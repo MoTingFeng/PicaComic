@@ -82,7 +82,10 @@ jobs:
           echo "versionCode = $BUILD_NUMBER (base $BASE + run $GITHUB_RUN_NUMBER)"
           echo "versionName = $APP_VERSION"
           # 依赖解析偶尔会被 Maven Central 429 限流打挂(与代码无关), 这里自动退避重试,
-          # 免得每次都要人工 rerun。
+          # 免得每次都要人工 rerun。两个坑:
+          # 1) Gradle 会把「找不到」的结果缓存进 ./gradle/caches/modules-2, 不清缓存的后几次
+          #    重试会在 1 秒内直接失败(等于没重试), 所以每次重试前清掉 org.jetbrains.kotlin 的缓存;
+          # 2) 429 是上游限流, 退避要够长(60/120/180s)。
           for attempt in 1 2 3 4; do
             echo "::group::flutter build apk (第 $attempt 次)"
             if flutter build apk --release \
@@ -96,8 +99,11 @@ jobs:
               echo "连续 4 次构建失败, 放弃"
               exit 1
             fi
-            wait_time=$((attempt * 30))
-            echo "第 $attempt 次构建失败(常见原因: Maven Central 429 限流), ${wait_time}s 后重试"
+            # 清掉 Gradle 的「找不到」负缓存, 否则重试连网络都不走
+            cache_root="$HOME/.gradle/caches/modules-2"
+            rm -rf "$cache_root/files-2.1/org.jetbrains.kotlin" "$cache_root"/metadata-* 2>/dev/null || true
+            wait_time=$((attempt * 60))
+            echo "第 $attempt 次构建失败(常见原因: Maven Central 429 限流), 已清 kotlin 负缓存, ${wait_time}s 后重试"
             sleep $wait_time
           done
 
