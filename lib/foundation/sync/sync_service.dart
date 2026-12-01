@@ -113,6 +113,12 @@ class SyncService {
   /// 首屏渲染完成后的冷启动同步延时器
   Timer? _startupTimer;
 
+  /// 自动上传失败后的退避重试计时器
+  Timer? _uploadRetryTimer;
+
+  /// 连续自动重试次数 (成功或放弃后清零)
+  int _uploadRetryCount = 0;
+
   /// 上次启动写了 'starting' 却没走到首屏(异常退出): 本次不自动同步
   bool _previousLaunchUnclean = false;
 
@@ -283,6 +289,31 @@ class SyncService {
     });
   }
 
+  /// 自动上传失败后按 5s / 15s 退避重试两次。
+  ///
+  /// 弱网抖一下不该让远端快照一直停在旧版本, 也不该等下一次数据改动才重试;
+  /// 但也不无限重试(失败时日志里能看出是哪台服务器、卡在哪个阶段)。
+  void _scheduleUploadRetry() {
+    if (_uploadRetryCount >= 2) {
+      _uploadRetryCount = 0;
+      return;
+    }
+    var delay = _uploadRetryCount == 0
+        ? const Duration(seconds: 5)
+        : const Duration(seconds: 15);
+    _uploadRetryCount++;
+    _uploadRetryTimer?.cancel();
+    _uploadRetryTimer = Timer(delay, () {
+      _uploadRetryTimer = null;
+      if (!isConfigured) {
+        return;
+      }
+      unawaited(uploadNow());
+    });
+    LogManager.addLog(LogLevel.info, 'Sync',
+        'Sync: ${delay.inSeconds}s 后重试上传(第 $_uploadRetryCount 次)');
+  }
+
   /// 记录本地设置项的修改时间, 供按项合并时判断谁更新
   void recordLocalChanges() {
     final settings = appdata.settings;
@@ -316,13 +347,21 @@ class SyncService {
       return false;
     }
     _syncing = true;
+    _uploadRetryTimer?.cancel();
+    _uploadRetryTimer = null;
     try {
-      return await _uploadSnapshot(cfg);
+      final ok = await _uploadSnapshot(cfg);
+      _uploadRetryCount = 0;
+      return ok;
     } catch (e, s) {
       LogManager.addLog(LogLevel.error, 'Sync', 'Sync: 上传失败\n$e\n$s');
       _state.lastResult = 'failed';
       _state.lastError = 'upload: $e';
       await _saveState();
+      // 设置页「立即上传」带 config, 失败就直接报错; 自动上传按 5s/15s 再试两次
+      if (config == null) {
+        _scheduleUploadRetry();
+      }
       return false;
     } finally {
       _syncing = false;
@@ -346,6 +385,9 @@ class SyncService {
     _syncing = true;
     _uploadTimer?.cancel();
     _uploadTimer = null;
+    _uploadRetryTimer?.cancel();
+    _uploadRetryTimer = null;
+    _uploadRetryCount = 0;
     final startedAt = DateTime.now();
     final stats = SyncStats();
     final pulled = <String>[];
@@ -796,6 +838,10 @@ class SyncService {
   }
 
   Future<bool> _uploadSnapshot(WebdavConfig cfg) async {
+    final startedAt = DateTime.now();
+    // 日志里要能看出连的是哪台服务器: 以前只有一句「上传失败」+ 超时, 无法判断
+    // 是网络抖动、代理还是服务端限流
+    final host = Uri.tryParse(cfg.url)?.host ?? cfg.url;
     recordLocalChanges();
     ReadPositionStore.instance.saveToFile();
     final now = DateTime.now().millisecondsSinceEpoch;
@@ -806,19 +852,34 @@ class SyncService {
       updatedAt: now,
       settingsMeta: _settingsMeta,
     );
-    await Webdav.ensureDevicesDir(cfg);
-    await Webdav.uploadFile(
-        cfg, cfg.remotePath(syncDevicePath(_state.deviceId)), outPath);
-    await Webdav.writeText(
-      cfg,
-      cfg.remotePath(syncStateRemoteFileName),
-      const JsonEncoder.withIndent('  ').convert({
-        'updatedAt': now,
-        'writer': _state.deviceId,
-        'version': syncProtocolVersion,
-      }),
-    );
     final file = File(outPath);
+    final sizeMb =
+        file.existsSync() ? (file.lengthSync() / (1024 * 1024)).toStringAsFixed(2) : '?';
+    // 分阶段记录: 失败时能区分「连不上服务器」和「传到一半被打断」
+    var phase = '建远端目录';
+    try {
+      await Webdav.ensureDevicesDir(cfg);
+      phase = '上传快照';
+      await Webdav.uploadFile(
+          cfg, cfg.remotePath(syncDevicePath(_state.deviceId)), outPath);
+      phase = '写同步状态文件';
+      await Webdav.writeText(
+        cfg,
+        cfg.remotePath(syncStateRemoteFileName),
+        const JsonEncoder.withIndent('  ').convert({
+          'updatedAt': now,
+          'writer': _state.deviceId,
+          'version': syncProtocolVersion,
+        }),
+      );
+    } catch (e) {
+      LogManager.addLog(
+          LogLevel.error,
+          'Sync',
+          'Sync: 上传快照失败 [$phase] host=$host 已用 '
+              '${DateTime.now().difference(startedAt).inMilliseconds}ms\n$e');
+      rethrow;
+    }
     _state.ownUpdatedAt = now;
     _state.devices[_state.deviceId] = SyncDeviceState(
       hash: sha256OfFile(outPath),
@@ -826,6 +887,11 @@ class SyncService {
       updatedAt: now,
     );
     await _saveState();
+    LogManager.addLog(
+        LogLevel.info,
+        'Sync',
+        'Sync: 本机快照已上传 host=$host ${sizeMb}MB 耗时 '
+            '${DateTime.now().difference(startedAt).inMilliseconds}ms');
     return true;
   }
 

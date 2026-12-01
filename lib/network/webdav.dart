@@ -45,7 +45,9 @@ class WebdavConfig {
 /// 兼容旧调用点: [uploadData]/[downloadData]/[syncData] 语义已改成
 /// 「上传自己的设备快照」/「合并同步」。
 class Webdav {
-  static webdav.Client _client(WebdavConfig config, {int connectTimeoutMs = 8000}) {
+  /// 连接超时 15s: 原来是 8s, 弱网/代理抖动时经常连都连不上就失败
+  /// (4.10.3 日志里 8 次「上传失败」全是 connection timeout 8s)
+  static webdav.Client _client(WebdavConfig config, {int connectTimeoutMs = 15000}) {
     final client = webdav.newClient(
       config.url,
       user: config.user,

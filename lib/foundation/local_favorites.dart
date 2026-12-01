@@ -792,9 +792,12 @@ class LocalFavoritesManager {
     if (item.coverPath.startsWith("file://")) {
       var data = DownloadManager()
           .getCover(item.coverPath.replaceFirst("file://", ""));
-      file.createSync(recursive: true);
-      file.writeAsBytesSync(data.readAsBytesSync());
-      return file;
+      if (data != null) {
+        file.createSync(recursive: true);
+        file.writeAsBytesSync(data.readAsBytesSync());
+        return file;
+      }
+      // 本地封面已经随下载一起删掉了, 继续走下面的网络取图
     }
     try {
       if (EhNetwork().cookiesStr == "") {

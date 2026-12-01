@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/painting.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:pica_comic/base.dart';
 import 'package:pica_comic/comic_source/comic_source.dart';
@@ -346,6 +347,10 @@ class DownloadManager with _DownloadDb implements Listenable {
   /// 触到上限记成 "5000+"。
   static const _dirFileCountLimit = 5000;
 
+  /// 内存告警阈值: 4.10.3 的真机日志里峰值到过 1901MB(maxRss 1950MB),
+  /// 超阈值时额外记一条带图片缓存明细的告警, 方便判断是谁占的
+  static const _memoryWarnThresholdBytes = 1200 * 1024 * 1024;
+
   String _downloadDirFileCount() {
     try {
       var dirPath = path;
@@ -408,13 +413,29 @@ class DownloadManager with _DownloadDb implements Listenable {
       });
       var dirFiles = _downloadDirFileCount();
       var fds = _openFileDescriptorCount();
+      // 位图缓存占用: 以前只有总 rss, 看不出 1.9GB 里有多少是解码后的图片
+      var imgMem =
+          _safeInt(() => PaintingBinding.instance.imageCache.currentSizeBytes);
+      var imgLive =
+          _safeInt(() => PaintingBinding.instance.imageCache.liveImageCount);
+      var imgPending =
+          _safeInt(() => PaintingBinding.instance.imageCache.pendingImageCount);
       LogManager.addLog(
           LogLevel.info,
           "Memory",
           "rss=${_mbText(rss)}MB maxRss=${_mbText(maxRss)}MB "
               "tasks=$tasks sources=${_activeTasks.length} images=$images "
+              "imgMem=${_mbText(imgMem)}MB imgLive=$imgLive imgPend=$imgPending "
               "logs=$logs logMB=${logFileMb.toStringAsFixed(1)} "
               "jsonKB=${jsonKb.toStringAsFixed(1)} dirFiles=$dirFiles fd=$fds");
+      if (rss > _memoryWarnThresholdBytes) {
+        LogManager.addLogThrottled("memory_high", LogLevel.warning, "Memory",
+            "内存偏高 rss=${_mbText(rss)}MB maxRss=${_mbText(maxRss)}MB "
+                "imgMem=${_mbText(imgMem)}MB imgLive=$imgLive imgPend=$imgPending "
+                "tasks=$tasks images=$images sources=${_activeTasks.length} "
+                "dirFiles=$dirFiles fd=$fds",
+            window: const Duration(minutes: 5));
+      }
     } catch (e) {
       // 采样本身失败绝不能影响下载
       LogManager.addLogThrottled("memory_sample_failed", LogLevel.warning,
@@ -617,8 +638,14 @@ class DownloadManager with _DownloadDb implements Listenable {
   Future<void> delete(List<String> ids) async {
     for (var id in ids) {
       try {
-        var directory = getDirectory(id);
+        var directory = getDirectoryOrNull(id);
+        _DownloadDb._cache.remove(id);
         _deleteFromDb(id);
+        // 目录名查不到时只清数据库记录: 空目录名拼出来就是下载根目录,
+        // 用它去删会把整批下载全带走
+        if (directory == null || directory.isEmpty) {
+          continue;
+        }
         var comic = Directory("$path/$directory");
         try {
           comic.delete(recursive: true);
@@ -642,14 +669,18 @@ class DownloadManager with _DownloadDb implements Listenable {
       if (comic.downloadedEps.length == 1) {
         return "Delete Error: only one downloaded episode";
       }
-      if (Directory("$path/${getDirectory(comic.id)}/${ep + 1}").existsSync()) {
-        Directory("$path/${getDirectory(comic.id)}/${ep + 1}")
+      var directory = getDirectoryOrNull(comic.id);
+      if (directory == null || directory.isEmpty) {
+        return "Delete Error: download record not found";
+      }
+      if (Directory("$path/$directory/${ep + 1}").existsSync()) {
+        Directory("$path/$directory/${ep + 1}")
             .deleteSync(recursive: true);
       }
-      var size = Directory("$path/${getDirectory(comic.id)}").getMBSizeSync();
+      var size = Directory("$path/$directory").getMBSizeSync();
       comic.downloadedEps.remove(ep);
       comic.comicSize = size;
-      _addToDb(comic, comic.directory ?? getDirectory(comic.id));
+      _addToDb(comic, comic.directory ?? directory);
       return null;
     } catch (e, s) {
       LogManager.addLog(LogLevel.error, "IO", "$e/n$s");
@@ -716,9 +747,16 @@ class DownloadManager with _DownloadDb implements Listenable {
 
   static final _downloadedFileName = <String, String>{};
 
-  ///获取封面, 所有漫画源通用
-  File getCover(String id) {
-    return File("$path/${getDirectory(id)}/cover.jpg");
+  /// 获取封面, 所有漫画源通用。
+  /// 记录已删除或封面文件不在时返回 null, 由界面显示占位图 ——
+  /// 直接 Image.file 一个不存在的文件会让 FileImage 抛 PathNotFoundException。
+  File? getCover(String id) {
+    var directory = getDirectoryOrNull(id);
+    if (directory == null) {
+      return null;
+    }
+    var file = File("$path/$directory/cover.jpg");
+    return file.existsSync() ? file : null;
   }
 }
 
@@ -1036,22 +1074,35 @@ abstract mixin class _DownloadDb {
 
   static final _cache = <String, String>{};
 
-  String getDirectory(String id) {
-    var directory = _cache[id];
-    if(directory == null) {
-      var result = _db!.select('''
+  /// 查 id 对应的下载目录名; 记录已经不在了(比如刚删除、列表还没刷新)返回 null。
+  ///
+  /// 原来这里直接 `result.first`，删除后列表残影会抛 "Bad state: No element"，
+  /// 而且是在 widget 构建里抛，整块区域变错误块。
+  String? getDirectoryOrNull(String id) {
+    var cached = _cache[id];
+    if (cached != null) {
+      return cached;
+    }
+    var result = _db!.select('''
       select directory from download
       where id = ?
     ''', [id]);
-      directory = result.first['directory'];
-      directory = _findAccurateDirectory(directory!);
-      if(_cache.length > 50) {
-        _cache.remove(_cache.keys.first);
-      }
-      _cache[id] = directory;
+    if (result.isEmpty) {
+      LogManager.addLogThrottled("download_dir_missing", LogLevel.warning,
+          "Download", "下载记录已不存在, 跳过目录查找: id=$id");
+      return null;
     }
+    var directory = _findAccurateDirectory(result.first['directory'].toString());
+    if(_cache.length > 50) {
+      _cache.remove(_cache.keys.first);
+    }
+    _cache[id] = directory;
     return directory;
   }
+
+  /// 旧接口: 记录不存在时返回空串。
+  /// 拼出来的路径一定不存在(不会误命中别的目录), 但调用方不能拿它去删目录。
+  String getDirectory(String id) => getDirectoryOrNull(id) ?? '';
 
   String _findAccurateDirectory(String directory) {
     return sanitizeFileName(directory);

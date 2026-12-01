@@ -357,9 +357,13 @@ class LocalFavoriteTile extends ComicTile {
 
   @override
   Widget get image => () {
-        if (DownloadManager().isExists(comic.toDownloadId())) {
+        // isExists 只查数据库记录, 封面文件可能已经不在, 这里要一起判空
+        var localCover = DownloadManager().isExists(comic.toDownloadId())
+            ? DownloadManager().getCover(comic.toDownloadId())
+            : null;
+        if (localCover != null) {
           return Image.file(
-            DownloadManager().getCover(comic.toDownloadId()),
+            localCover,
             fit: BoxFit.cover,
             height: double.infinity,
             filterQuality: FilterQuality.medium,

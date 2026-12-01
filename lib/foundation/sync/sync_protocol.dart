@@ -41,8 +41,12 @@ const String syncSnapshotSuffix = '.picadata';
 /// 高刷新率(38)、WebDAV 配置(45)、旧的数据版本号(46)
 const List<int> syncExcludedSettingIndices = [8, 13, 22, 38, 45, 46];
 
-/// 本地变更后延迟多久上传自己的快照
-const Duration syncUploadDebounce = Duration(seconds: 5);
+/// 本地变更后延迟多久上传自己的快照。
+///
+/// 每次上传都要重新导出整份快照再 PUT(实测 3.5-4s), 阅读时历史/进度写得勤,
+/// 原来 5 秒一次在弱网下会连续失败、反复白导出; 20 秒足够保证换设备能及时看到,
+/// 也把上传次数压下来(4.10.3 的日志里 13 分钟失败了 8 次)。
+const Duration syncUploadDebounce = Duration(seconds: 20);
 
 /// 回到前台后距上次成功同步至少多久才再同步
 const Duration syncResumeMinInterval = Duration(minutes: 2);

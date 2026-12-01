@@ -1496,7 +1496,8 @@ void showDownloadedComicMenu(
 
 class DownloadedComicTile extends ComicTile {
   final String size;
-  final File imagePath;
+  /// 封面文件; null 表示下载记录/封面文件已不在(例如刚被删除), 显示占位图
+  final File? imagePath;
   final String author;
   final String name;
   final String type;
@@ -1517,11 +1518,17 @@ class DownloadedComicTile extends ComicTile {
   String get description => "${size}MB";
 
   @override
-  Widget get image => Image.file(
-        imagePath,
-        fit: BoxFit.cover,
-        height: double.infinity,
-      );
+  Widget get image => imagePath == null
+      ? const Center(child: Icon(Icons.image_not_supported_outlined))
+      : Image.file(
+          imagePath!,
+          fit: BoxFit.cover,
+          height: double.infinity,
+          // 构建之后文件可能被删掉(删除下载), 这里兜底成占位图,
+          // 否则 FileImage 会抛 PathNotFoundException
+          errorBuilder: (_, __, ___) =>
+              const Center(child: Icon(Icons.image_not_supported_outlined)),
+        );
 
   @override
   void onTap_() => onTap();
