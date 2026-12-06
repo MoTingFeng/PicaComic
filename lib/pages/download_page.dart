@@ -16,6 +16,7 @@ import 'package:pica_comic/network/htmanga_network/ht_download_model.dart';
 import 'package:pica_comic/network/nhentai_network/download.dart';
 import 'package:pica_comic/network/nhentai_network/nhentai_main_network.dart';
 import 'package:pica_comic/pages/comic_page.dart';
+import 'package:pica_comic/pages/download_enqueue_failures_page.dart';
 import 'package:pica_comic/pages/picacg/comic_page.dart';
 import 'package:pica_comic/pages/reader/comic_reading_page.dart';
 import 'package:pica_comic/tools/extensions.dart';
@@ -292,170 +293,7 @@ class DownloadPage extends StatelessWidget {
     logic.find();
     // comics 已经是「当前源筛选 + 关键字」过滤后的结果, 直接整块铺网格;
     // 全选/全选已看过/删除/导出都基于 comics, 天然只作用于当前选中的源
-    var history = buildEnqueueHistory(context, logic);
-    return [
-      if (history != null) history,
-      buildGrid(context, logic, 0, logic.comics.length)
-    ];
-  }
-
-  /// 上次批量入队的入口: 面板关掉/App 重启之后, 仍能回看结果并逐批重试失败项。
-  ///
-  /// - 面板状态在内存里: 「查看」重新打开同一个面板(每本状态 + 逐话页数都在)
-  /// - 失败项按批落盘并保留最近若干批: 老记录不会被新一批覆盖, 可以逐条重试
-  Widget? buildEnqueueHistory(
-      BuildContext context, DownloadPageLogic logic) {
-    var store = DownloadEnqueueStore.instance;
-    var batch = store.lastBatch;
-    if (batch == null && store.failureBatches.isEmpty) {
-      return null;
-    }
-    var scheme = Theme.of(context).colorScheme;
-    var rows = store.historyRows;
-    return SliverToBoxAdapter(
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(12, 4, 12, 8),
-        child: Material(
-          color: scheme.surfaceContainerHighest,
-          borderRadius: BorderRadius.circular(12),
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(12, 6, 6, 6),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                if (batch != null) _buildLatestEnqueueRow(context, logic, batch),
-                for (var failure in rows)
-                  _buildEnqueueHistoryRow(context, logic, failure),
-              ],
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-
-  /// 常驻入口点开的内容: 最近一次入队 + 最近几条失败历史。
-  ///
-  /// 顶部横幅只在有记录时出现, 所以另给一个 appbar 入口(有失败项时带角标),
-  /// 免得用户"找不到那个按钮"。
-  void showEnqueueHistory(BuildContext context, DownloadPageLogic logic) {
-    var store = DownloadEnqueueStore.instance;
-    var batch = store.lastBatch;
-    var rows = store.historyRows;
-    showDialog(
-      context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: Text("批量入队记录".tl),
-        contentPadding: const EdgeInsets.fromLTRB(8, 8, 8, 0),
-        content: SizedBox(
-          width: 420,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              if (batch != null)
-                _buildLatestEnqueueRow(context, logic, batch,
-                    beforeAction: () => Navigator.of(dialogContext).pop()),
-              for (var failure in rows)
-                _buildEnqueueHistoryRow(context, logic, failure,
-                    beforeAction: () => Navigator.of(dialogContext).pop()),
-              if (batch == null && rows.isEmpty)
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(12, 4, 12, 16),
-                  child: Text(
-                    "还没有批量入队记录。在漫画列表里多选 → 下载 之后，这里会保留每批的结果和失败项（失败项重启后也还在，可以逐条重试）。".tl,
-                    style: TextStyle(
-                        fontSize: 12,
-                        color: Theme.of(context).colorScheme.outline),
-                  ),
-                ),
-            ],
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(dialogContext).pop(),
-            child: Text("关闭".tl),
-          ),
-        ],
-      ),
-    );
-  }
-
-  /// 顶部一行: 最近一次入队(内存里的会话)的汇总
-  Widget _buildLatestEnqueueRow(
-      BuildContext context, DownloadPageLogic logic, DownloadEnqueueBatch batch,
-      {void Function()? beforeAction}) {
-    var scheme = Theme.of(context).colorScheme;
-    var failed = batch.count(DownloadEnqueueResult.failed);
-    var text = "上次入队：入队 @a · 跳过 @b · 失败 @c".tlParams({
-      "a": "${batch.count(DownloadEnqueueResult.queued)}",
-      "b": "${batch.count(DownloadEnqueueResult.skipped)}",
-      "c": "$failed",
-    });
-    return Row(
-      children: [
-        Icon(Icons.playlist_add_check_circle_outlined,
-            size: 18, color: scheme.primary),
-        const SizedBox(width: 8),
-        Expanded(
-          child: Text(text,
-              style: TextStyle(fontSize: 12, color: scheme.outline)),
-        ),
-        TextButton(
-            onPressed: () {
-              beforeAction?.call();
-              openLastBatchPanel();
-            },
-            child: Text("查看".tl)),
-        if (failed > 0)
-          TextButton(
-            onPressed: () async {
-              beforeAction?.call();
-              await retryPendingEnqueueFailures();
-              logic.update();
-            },
-            child: Text("重试失败项 (@a)".tlParams({"a": "$failed"})),
-          ),
-      ],
-    );
-  }
-
-  /// 历史行: 某一批失败记录 + 单独重试(重试成功后这条会被新结果替换)
-  Widget _buildEnqueueHistoryRow(BuildContext context,
-      DownloadPageLogic logic, EnqueueFailureBatch failure,
-      {void Function()? beforeAction}) {
-    var scheme = Theme.of(context).colorScheme;
-    var time = DateTime.fromMillisecondsSinceEpoch(failure.at);
-    String two(int v) => v.toString().padLeft(2, "0");
-    var when =
-        "${two(time.month)}-${two(time.day)} ${two(time.hour)}:${two(time.minute)}";
-    var firstTitle = failure.items.first.request.title.replaceAll("\n", "");
-    return Row(
-      children: [
-        Icon(Icons.history, size: 16, color: scheme.outline),
-        const SizedBox(width: 8),
-        Expanded(
-          child: Text(
-            "@t · 失败 @c 本 · @n".tlParams({
-              "t": when,
-              "c": "${failure.count}",
-              "n": firstTitle,
-            }),
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: TextStyle(fontSize: 11, color: scheme.outline),
-          ),
-        ),
-        TextButton(
-          onPressed: () async {
-            beforeAction?.call();
-            await retryEnqueueFailures(failure);
-            logic.update();
-          },
-          child: Text("重试".tl),
-        ),
-      ],
-    );
+    return [buildGrid(context, logic, 0, logic.comics.length)];
   }
 
   Widget buildGrid(
@@ -1063,17 +901,18 @@ class DownloadPage extends StatelessWidget {
         ),
       if (!logic.selecting && !logic.searchMode)
         Tooltip(
-          message: "批量入队记录".tl,
+          message: "下载失败清单".tl,
           child: IconButton(
-            // 常驻入口: 之前只在有记录时显示一条横幅, 没数据就完全看不到入口
+            // 常驻入口: 失败项在「下载失败清单」里勾选手动重试
             icon: Badge(
               isLabelVisible:
-                  DownloadEnqueueStore.instance.failureBatches.isNotEmpty,
+                  DownloadEnqueueStore.instance.failureItems.isNotEmpty,
               label: Text(
-                  "${DownloadEnqueueStore.instance.failureBatches.fold<int>(0, (sum, batch) => sum + batch.count)}"),
+                  "\${DownloadEnqueueStore.instance.failureItems.length}"),
               child: const Icon(Icons.playlist_add_check_circle_outlined),
             ),
-            onPressed: () => showEnqueueHistory(context, logic),
+            onPressed: () => App.to(context,
+                () => const DownloadEnqueueFailuresPage()),
           ),
         ),
       if (!logic.selecting && !logic.searchMode)

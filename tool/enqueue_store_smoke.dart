@@ -1,10 +1,9 @@
 import 'package:pica_comic/foundation/download_enqueue_store.dart';
 
-/// 回归测试: 重试失败项时的「逐项对账」。
+/// 回归测试: 入队失败清单的「逐项对账」。
 ///
-/// 背景: 4.10.5 的重试是整条删除旧记录再写新的, 于是「点重试 → 面板里点中断」
-/// 会把原来的失败记录直接弄丢。现在改成按 key+target 对账: 处理过的由本轮结果
-/// 取代, 没处理到的继续保留。
+/// 目标行为: 勾选重试后, 成功的条目从清单消失, 仍失败的只更新原因和时间(不重复),
+/// 本轮没处理到的(中途中断、因源不支持被跳过)原样保留。
 int _failed = 0;
 
 void _check(bool ok, String name) {
@@ -16,49 +15,48 @@ void _check(bool ok, String name) {
   }
 }
 
-DownloadEnqueueRequest _req(String key, String target) =>
-    (key: key, target: target, title: '标题-$target');
+DownloadEnqueueRequest _req(String target) =>
+    (key: 'picacg', target: target, title: '标题-$target');
 
-({DownloadEnqueueRequest request, String message}) _item(
-        String key, String target, String message) =>
-    (request: _req(key, target), message: message);
-
-({DownloadEnqueueRequest request, String message}) _failedItem(
-        String key, String target) =>
-    _item(key, target, '网络错误');
+EnqueueFailureItem _item(String target, String message, int at) =>
+    EnqueueFailureItem(request: _req(target), message: message, at: at);
 
 void main() {
-  // 1) 中断在第一步: 一项都没处理 → 旧记录原样保留
   var previous = [
-    _failedItem('picacg', 'a'),
-    _failedItem('picacg', 'b'),
-    _failedItem('picacg', 'c'),
+    _item('a', '网络错误', 100),
+    _item('b', '超时', 200),
+    _item('c', '解析失败', 300),
   ];
-  var requests = [_req('picacg', 'a'), _req('picacg', 'b'), _req('picacg', 'c')];
+  var requests = [_req('a'), _req('b'), _req('c')];
+
+  // 1) 一项都没处理(中断在第一步) → 清单不变
   var merged = mergeFailureItems(
     previous: previous,
     requests: requests,
     outcomes: [null, null, null],
+    at: 400,
   );
-  _check(merged.length == 3, '中断在第一步: 旧记录全部保留');
+  _check(merged.length == 3, '中断在第一步: 清单不变');
 
-  // 2) 处理了两项(一成功一失败) → 失败项 + 未处理的 1 项
+  // 2) a 成功入队, b 仍失败, c 没处理 → a 消失、b 更新、c 保留
   merged = mergeFailureItems(
     previous: previous,
     requests: requests,
     outcomes: [
       const DownloadEnqueueOutcome(DownloadEnqueueResult.queued),
-      const DownloadEnqueueOutcome(DownloadEnqueueResult.failed, message: '又失败'),
+      const DownloadEnqueueOutcome(DownloadEnqueueResult.failed, message: '还是超时'),
       null,
     ],
+    at: 400,
   );
-  _check(merged.length == 2, '处理 2/3: 只剩 1 失败 + 1 未处理');
+  _check(merged.length == 2, '处理 2/3: 成功的消失, 剩 2 条');
   _check(
-      merged.any((e) => e.request.target == 'b' && e.message == '又失败') &&
-          merged.any((e) => e.request.target == 'c'),
-      '处理 2/3: 失败项用本轮原因, 未处理项保留');
+      merged.any((e) => e.request.target == 'b' && e.message == '还是超时' && e.at == 400),
+      '处理 2/3: 失败项更新为新原因和时间');
+  _check(merged.any((e) => e.request.target == 'c' && e.at == 300),
+      '处理 2/3: 未处理项原样保留');
 
-  // 3) 全部处理且都成功 → 记录清空
+  // 3) 全部成功 → 清单清空
   merged = mergeFailureItems(
     previous: previous,
     requests: requests,
@@ -67,31 +65,40 @@ void main() {
       const DownloadEnqueueOutcome(DownloadEnqueueResult.skipped),
       const DownloadEnqueueOutcome(DownloadEnqueueResult.queued),
     ],
+    at: 400,
   );
-  _check(merged.isEmpty, '全部成功: 记录清空');
+  _check(merged.isEmpty, '全部成功/跳过: 清单清空');
 
-  // 4) 只重试其中一项(其余从未失败过) → 只记这一项
+  // 4) 同一本重复失败 → 只有一条(去重, 取最新原因)
   merged = mergeFailureItems(
-    previous: [_failedItem('jm', 'x')],
-    requests: [_req('jm', 'x')],
-    outcomes: [const DownloadEnqueueOutcome(DownloadEnqueueResult.failed, message: 'still')],
-  );
-  _check(merged.length == 1 && merged.first.message == 'still', '单项重试仍失败: 只留一项');
-
-  // 5) 旧记录里本轮根本没请求的项(确定性失败被跳过) → 保留
-  merged = mergeFailureItems(
-    previous: [
-      _item('jm', 'x', '该漫画源不支持下载'),
-      _failedItem('jm', 'y'),
+    previous: [_item('a', '旧原因', 100)],
+    requests: [_req('a')],
+    outcomes: [
+      const DownloadEnqueueOutcome(DownloadEnqueueResult.failed, message: '新原因'),
     ],
-    requests: [_req('jm', 'y')],
-    outcomes: [null],
+    at: 500,
   );
-  _check(
-      merged.length == 2 &&
-          merged.any((e) => e.request.target == 'x') &&
-          merged.any((e) => e.request.target == 'y'),
-      '跳过的确定性失败 + 中断的项都保留');
+  _check(merged.length == 1 && merged.first.message == '新原因' && merged.first.at == 500,
+      '同一本再次失败: 去重并更新原因');
+
+  // 5) 因源不支持被跳过(不在本次 requests 里) → 保留在清单
+  merged = mergeFailureItems(
+    previous: [_item('x', '该漫画源不支持下载', 100), _item('a', '超时', 200)],
+    requests: [_req('a')],
+    outcomes: [const DownloadEnqueueOutcome(DownloadEnqueueResult.queued)],
+    at: 600,
+  );
+  _check(merged.length == 1 && merged.first.request.target == 'x',
+      '不支持下载的条目保留, 成功的移除');
+
+  // 6) 排序: 最近失败的在前
+  merged = mergeFailureItems(
+    previous: [_item('a', 'err', 100), _item('b', 'err', 300)],
+    requests: const [],
+    outcomes: const [],
+    at: 0,
+  );
+  _check(merged.first.request.target == 'b', '排序: 最近失败在前');
 
   print(_failed == 0 ? '全部通过' : '失败 $_failed 项');
   if (_failed != 0) {

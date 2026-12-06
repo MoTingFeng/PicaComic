@@ -180,26 +180,22 @@ Future<DownloadEnqueueOutcome> downloadComicDirectly({
 Future<void> downloadComicsDirectly(
     List<DownloadEnqueueRequest> requests,
   {void Function()? onConfirmed,
-  /// 不为空时表示这次是「重试某一批失败项」: 逐项替换那条历史记录, 且不顶掉
+  /// 这次是「重试失败项」而不是新的批量入队: 确认框文案不同, 且不顶掉
   /// 「上次入队」的会话
-  int? replacesFailureBatchAt}) async {
+  bool asRetry = false}) async {
   if (requests.isEmpty) {
     showToast(message: "所选漫画不支持直接下载".tl);
     return;
   }
-  var retryMode = replacesFailureBatchAt != null;
-  if (!await _confirmDownload("", count: requests.length, retry: retryMode)) {
+  if (!await _confirmDownload("", count: requests.length, retry: asRetry)) {
     return;
   }
   // 确认通过才通知调用方(如退出多选); 用户取消则完全不动
   onConfirmed?.call();
   var batch = DownloadEnqueueBatch(requests);
-  await DownloadEnqueueStore.instance
-      .recordBatch(batch, asMainSession: !retryMode);
-  await _presentBatch(batch,
-      runNow: true,
-      replacesAt: replacesFailureBatchAt,
-      asMainSession: !retryMode);
+  await DownloadEnqueueStore.instance.recordBatch(batch,
+      asMainSession: !asRetry);
+  await _presentBatch(batch, runNow: true, asMainSession: !asRetry);
 }
 
 /// 重新打开最近一次批量入队面板(下载页入口): 只回看每本的状态, 不重复处理
@@ -211,30 +207,30 @@ void openLastBatchPanel() {
   unawaited(_presentBatch(batch, runNow: false));
 }
 
-/// 重试最新一批落盘的入队失败项(下载页顶部入口, 重启后也能用)
+/// 重试清单里所有可重试的失败项
 Future<void> retryPendingEnqueueFailures() async {
-  var batch = DownloadEnqueueStore.instance.latestFailureBatch;
-  if (batch == null) {
-    return;
-  }
-  await retryEnqueueFailures(batch);
+  await retryEnqueueItems(DownloadEnqueueStore.instance.failureItems);
 }
 
-/// 重试指定某一批失败项(下载页历史列表里逐条重试)
+/// 重试指定的失败项(清单页「重试选中」用)。
 ///
 /// 「该漫画源不支持下载」这类失败重试必然再失败, 直接跳过:
-/// 它们留在记录里(对账时算「本轮没处理到」), 不会白跑一次也不刷时间。
-Future<void> retryEnqueueFailures(EnqueueFailureBatch failureBatch) async {
-  var retryable = <DownloadEnqueueRequest>[];
+/// 它们留在清单里(对账时算「本轮没处理到」), 不会白跑一次也不刷时间。
+/// 重试成功(入队/跳过)的条目会在记录后自动从清单消失。
+Future<void> retryEnqueueItems(List<EnqueueFailureItem> items) async {
+  if (items.isEmpty) {
+    return;
+  }
+  var requests = <DownloadEnqueueRequest>[];
   var skipped = 0;
-  for (var item in failureBatch.items) {
-    if (_retryWillNotHelp(item.message)) {
+  for (var item in items) {
+    if (enqueueFailureNotRetryable(item.message)) {
       skipped++;
       continue;
     }
-    retryable.add(item.request);
+    requests.add(item.request);
   }
-  if (retryable.isEmpty) {
+  if (requests.isEmpty) {
     showToast(message: "这些失败重试也不会成功(原因是漫画源不支持下载)".tl);
     return;
   }
@@ -242,27 +238,16 @@ Future<void> retryEnqueueFailures(EnqueueFailureBatch failureBatch) async {
     showToast(
         message: "已跳过 @a 项重试也不会成功的失败".tlParams({"a": "$skipped"}));
   }
-  await downloadComicsDirectly(retryable,
-      replacesFailureBatchAt: failureBatch.at);
+  await downloadComicsDirectly(requests, asRetry: true);
 }
-
-/// 确定性失败: 重试没有意义
-bool _retryWillNotHelp(String message) => message.contains("不支持下载");
 
 /// 展示批量入队面板; [runNow] 为 true 时顺便把整批处理一遍。
 ///
 /// 面板状态都在 [batch] 里, 所以同一批可以被重新打开回看。
 Future<void> _presentBatch(DownloadEnqueueBatch batch,
-    {required bool runNow,
-    int? replacesAt,
-    bool asMainSession = true}) async {
+    {required bool runNow, bool asMainSession = true}) async {
   BuildContext? panelContext;
   var store = DownloadEnqueueStore.instance;
-  /// 这一批的失败记录目前在历史里的批号; 同一批再次处理(重试失败项)时替换它
-  int? recordedAt = replacesAt;
-  if (recordedAt == null && identical(store.lastBatch, batch)) {
-    recordedAt = store.lastBatchFailureAt;
-  }
   var panelClosed = false;
   void closePanel(BuildContext dialogContext) {
     panelClosed = true;
@@ -299,9 +284,8 @@ Future<void> _presentBatch(DownloadEnqueueBatch batch,
       }
     }
     batch.currentIndex.value = -1;
-    // 返回本次写入的批号(没失败项时为 null): 面板里再次重试时替换这一条
-    recordedAt = await store.recordBatch(batch,
-        replacesAt: recordedAt, asMainSession: asMainSession);
+    // 逐项对账: 成功的从清单移除, 失败的更新原因/时间, 未处理到的保留
+    await store.recordBatch(batch, asMainSession: asMainSession);
   }
 
   /// 全部处理完且没有失败时自动收起面板

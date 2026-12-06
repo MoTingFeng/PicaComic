@@ -95,144 +95,124 @@ class DownloadEnqueueBatch {
       ];
 }
 
-/// 某一批入队里失败的条目(落盘, 跨重启保留)。
-///
-/// [at] 是这批失败记录的时间戳, 同时当作批次标识: 重试某一批时用它替换旧记录。
-class EnqueueFailureBatch {
-  EnqueueFailureBatch(this.at, this.items);
+/// 一条入队失败记录(按漫画去重, 同一本多次失败只留最新一条)。
+class EnqueueFailureItem {
+  const EnqueueFailureItem({
+    required this.request,
+    required this.message,
+    required this.at,
+  });
 
+  final DownloadEnqueueRequest request;
+
+  /// 最近一次失败原因
+  final String message;
+
+  /// 最近一次失败时间(毫秒)
   final int at;
 
-  final List<({DownloadEnqueueRequest request, String message})> items;
-
-  int get count => items.length;
-
-  List<DownloadEnqueueRequest> get requests =>
-      [for (var item in items) item.request];
+  /// 去重用的键
+  String get id => "${request.key}\u0000${request.target}";
 
   Map<String, dynamic> toJson() => {
+        "key": request.key,
+        "target": request.target,
+        "title": request.title,
+        "message": message,
         "at": at,
-        "items": [
-          for (var item in items)
-            {
-              "key": item.request.key,
-              "target": item.request.target,
-              "title": item.request.title,
-              "message": item.message,
-            }
-        ],
       };
 
-  static EnqueueFailureBatch? tryParse(dynamic json) {
+  static EnqueueFailureItem? tryParse(dynamic json) {
     if (json is! Map) {
       return null;
     }
-    var at = json["at"] is int ? json["at"] as int : 0;
-    var rawItems = json["items"];
-    if (rawItems is! List) {
+    var key = json["key"];
+    var target = json["target"];
+    if (key is! String || target is! String) {
       return null;
     }
-    var items = <({DownloadEnqueueRequest request, String message})>[];
-    for (var item in rawItems) {
-      if (item is! Map) {
-        continue;
-      }
-      var key = item["key"];
-      var target = item["target"];
-      if (key is! String || target is! String) {
-        continue;
-      }
-      items.add((
-        request: (
-          key: key,
-          target: target,
-          title: item["title"] is String ? item["title"] as String : "",
-        ),
-        message: item["message"] is String ? item["message"] as String : "",
-      ));
-    }
-    if (items.isEmpty) {
-      return null;
-    }
-    return EnqueueFailureBatch(at, items);
+    return EnqueueFailureItem(
+      request: (
+        key: key,
+        target: target,
+        title: json["title"] is String ? json["title"] as String : "",
+      ),
+      message: json["message"] is String ? json["message"] as String : "",
+      at: json["at"] is int ? json["at"] as int : 0,
+    );
   }
 }
 
-/// 重试对账(纯函数, 便于测试): 本轮失败项 + 旧记录里本轮**没处理到**的项。
+/// 重试/记录时的逐项对账(纯函数, 便于测试)。
 ///
-/// 「处理到」的判据是本轮 outcomes 对应下标非 null —— 无论成功还是失败,
-/// 都由本轮结果取代旧条目; 没处理到的(中途中断、或那些重试也不会成功的项)保留。
-/// 以前是整条删除旧记录, 于是「点重试 → 面板里点中断」会直接把失败记录弄丢。
-List<({DownloadEnqueueRequest request, String message})> mergeFailureItems({
-  required List<({DownloadEnqueueRequest request, String message})> previous,
+/// 从 [previous] 出发: 本轮**处理过**的漫画, 失败就更新原因和时间, 成功(入队/跳过)
+/// 就从清单里移除; 本轮**没处理到**的(中途中断、或跳过的确定性失败)原样保留。
+/// 这样「重试成功即消失、失败只更新一条」, 不会因为重试产生重复条目。
+List<EnqueueFailureItem> mergeFailureItems({
+  required List<EnqueueFailureItem> previous,
   required List<DownloadEnqueueRequest> requests,
   required List<DownloadEnqueueOutcome?> outcomes,
+  required int at,
 }) {
-  var result = <({DownloadEnqueueRequest request, String message})>[];
+  // key -> 请求在本轮的下标
+  var indexOf = <String, int>{};
+  for (var i = 0; i < requests.length; i++) {
+    var request = requests[i];
+    indexOf["${request.key}\u0000${request.target}"] = i;
+  }
+  var merged = <String, EnqueueFailureItem>{
+    for (var item in previous) item.id: item,
+  };
   for (var i = 0; i < requests.length; i++) {
     var outcome = outcomes[i];
-    if (outcome?.result == DownloadEnqueueResult.failed) {
-      result.add((request: requests[i], message: outcome?.message ?? ""));
-    }
-  }
-  for (var item in previous) {
-    var index = -1;
-    for (var i = 0; i < requests.length; i++) {
-      if (requests[i].key == item.request.key &&
-          requests[i].target == item.request.target) {
-        index = i;
-        break;
-      }
-    }
-    // 本轮处理过(成功或失败) → 已被本轮结果取代, 不再保留旧条目
-    if (index >= 0 && outcomes[index] != null) {
+    if (outcome == null) {
       continue;
     }
-    result.add(item);
+    var request = requests[i];
+    var id = "${request.key}\u0000${request.target}";
+    if (outcome.result == DownloadEnqueueResult.failed) {
+      merged[id] = EnqueueFailureItem(
+        request: request,
+        message: outcome.message ?? "",
+        at: at,
+      );
+    } else {
+      merged.remove(id);
+    }
   }
+  var result = merged.values.toList()
+    ..sort((a, b) => b.at.compareTo(a.at));
   return result;
 }
 
-/// 批量入队结果的仓库。
+/// 这类失败是确定性的, 重试没有意义(该源根本不支持下载)
+bool enqueueFailureNotRetryable(String message) => message.contains("不支持下载");
+
+/// 入队失败清单(落盘) + 最近一次入队会话(仅内存)。
 ///
-/// 两件事:
-/// 1. 最近一次批量会话留在内存里 —— 面板关掉后可以从下载页重新打开回看;
-/// 2. 失败项按批落盘并保留最近若干批 —— 重启后仍能在下载页看到并逐批重试
-///    (不再像第一版那样被下一批直接覆盖)。
+/// 失败项按**漫画**去重保存, 重启后仍可在下载页的「下载失败清单」里勾选重试;
+/// 重试成功的会自动从清单消失。
 class DownloadEnqueueStore {
   DownloadEnqueueStore._();
 
   static final DownloadEnqueueStore instance = DownloadEnqueueStore._();
 
-  /// 最多保留多少批失败记录
-  static const maxFailureBatches = 20;
+  /// 最多保存多少条失败项, 超了丢最旧的
+  static const maxFailureItems = 200;
 
-  /// 下载页最多展示几条历史(不含当前内存里这一批)
-  static const maxHistoryRows = 3;
-
-  /// 最近一次批量入队(仅内存)
+  /// 最近一次批量入队(仅内存, 供「查看面板」)
   DownloadEnqueueBatch? lastBatch;
 
-  /// 落盘的失败记录, 最新的在前
-  List<EnqueueFailureBatch> failureBatches = [];
-
-  /// 最近一次批量记录对应的失败批次时间。
-  /// 用来在历史列表里排除它: 它已经由顶部的「上次入队」那一行表示了。
-  int? lastBatchFailureAt;
+  /// 失败清单, 最近失败的在前
+  List<EnqueueFailureItem> failureItems = [];
 
   bool _loaded = false;
 
   File get _file => File("${App.dataPath}/download_enqueue_failures.json");
 
-  /// 除当前这批之外的历史记录(最新在前, 最多 [maxHistoryRows] 条)
-  List<EnqueueFailureBatch> get historyRows => failureBatches
-      .where((batch) => batch.at != lastBatchFailureAt)
-      .take(maxHistoryRows)
-      .toList();
-
-  /// 最新一批失败条目(顶部「重试失败项」用)
-  EnqueueFailureBatch? get latestFailureBatch =>
-      failureBatches.isEmpty ? null : failureBatches.first;
+  /// 可以重试的条目数(排除「该源不支持下载」)
+  int get retryableCount =>
+      failureItems.where((item) => !enqueueFailureNotRetryable(item.message)).length;
 
   /// 读一次就够了; 失败不影响功能(只影响入口显示)
   Future<void> load() async {
@@ -248,91 +228,88 @@ class DownloadEnqueueStore {
       if (json is! Map) {
         return;
       }
-      var batches = json["batches"];
-      if (batches is List) {
-        for (var item in batches) {
-          var batch = EnqueueFailureBatch.tryParse(item);
-          if (batch != null) {
-            failureBatches.add(batch);
+      var rawItems = <dynamic>[];
+      if (json["items"] is List) {
+        // v1 / v3: 直接是条目列表
+        rawItems = json["items"] as List;
+      } else if (json["batches"] is List) {
+        // v2: 按批保存, 扁平化后按漫画去重
+        for (var batch in json["batches"] as List) {
+          if (batch is Map && batch["items"] is List) {
+            rawItems.addAll(batch["items"] as List);
           }
         }
-      } else if (json["items"] is List) {
-        // 兼容 4.10.5 的旧格式: {"updatedAt":..., "items":[...]}, 只有一批
-        var legacy = EnqueueFailureBatch.tryParse({
-          "at": json["updatedAt"] is int ? json["updatedAt"] : 0,
-          "items": json["items"],
-        });
-        if (legacy != null) {
-          failureBatches.add(legacy);
+      }
+      var merged = <String, EnqueueFailureItem>{};
+      for (var raw in rawItems) {
+        var item = EnqueueFailureItem.tryParse(raw);
+        if (item == null) {
+          continue;
+        }
+        var existing = merged[item.id];
+        if (existing == null || item.at >= existing.at) {
+          merged[item.id] = item;
         }
       }
-      failureBatches.sort((a, b) => b.at.compareTo(a.at));
+      failureItems = merged.values.toList()
+        ..sort((a, b) => b.at.compareTo(a.at));
     } catch (e, s) {
       LogManager.addLog(
           LogLevel.error, "Download", "读取入队失败记录失败(忽略): $e\n$s");
     }
   }
 
-  /// 记录一次批量结果, 返回本次新写入的失败批次时间(没有失败项时返回 null)。
+  /// 记录一轮处理结果: 失败的更新/新增, 成功的从清单移除。
   ///
-  /// [replacesAt] 不为空表示这是一次「重试某一批」: 按 key+target **逐项对账**——
-  /// 本轮处理过的项由本轮结果取代; 本轮**没处理到**的项(中途点中断、或跳过那些
-  /// 重试也不会成功的项)继续留在记录里。以前是整条删除, 于是「点重试 →
-  /// 面板里点中断」会把原来的失败记录直接弄丢。
-  ///
-  /// [asMainSession] 为 false 时不更新 [lastBatch]: 重试批次不该顶掉
-  /// 「上次入队」那次会话, 否则顶部「查看」看到的就变成重试的这一小批了。
-  Future<int?> recordBatch(DownloadEnqueueBatch batch,
-      {int? replacesAt, bool asMainSession = true}) async {
+  /// [asMainSession] 为 false 时不更新 [lastBatch] —— 重试不该顶掉「上次入队」会话。
+  Future<void> recordBatch(DownloadEnqueueBatch batch,
+      {bool asMainSession = true}) async {
     if (asMainSession) {
       lastBatch = batch;
     }
     var at = DateTime.now().millisecondsSinceEpoch;
-    var previous = <({DownloadEnqueueRequest request, String message})>[];
-    var replacedCurrentSession = false;
-    if (replacesAt != null) {
-      replacedCurrentSession = replacesAt == lastBatchFailureAt;
-      for (var item in failureBatches) {
-        if (item.at == replacesAt) {
-          previous = item.items;
-          break;
-        }
-      }
-      failureBatches.removeWhere((item) => item.at == replacesAt);
-    }
-    var merged = mergeFailureItems(
-      previous: previous,
+    failureItems = mergeFailureItems(
+      previous: failureItems,
       requests: batch.requests,
       outcomes: batch.outcomes.value,
+      at: at,
     );
-    if (asMainSession || replacedCurrentSession) {
-      lastBatchFailureAt = null;
-    }
-    if (merged.isNotEmpty) {
-      failureBatches.insert(0, EnqueueFailureBatch(at, merged));
-      if (asMainSession || replacedCurrentSession) {
-        lastBatchFailureAt = at;
-      }
-      if (failureBatches.length > maxFailureBatches) {
-        failureBatches = failureBatches.take(maxFailureBatches).toList();
-      }
+    if (failureItems.length > maxFailureItems) {
+      failureItems = failureItems.take(maxFailureItems).toList();
     }
     await _save();
-    return merged.isEmpty ? null : at;
+  }
+
+  /// 手动移除条目(不想再下 / 已经自己处理掉了)
+  Future<void> removeItems(Iterable<EnqueueFailureItem> items) async {
+    var ids = {for (var item in items) item.id};
+    if (ids.isEmpty) {
+      return;
+    }
+    failureItems.removeWhere((item) => ids.contains(item.id));
+    await _save();
+  }
+
+  Future<void> clearAll() async {
+    if (failureItems.isEmpty) {
+      return;
+    }
+    failureItems = [];
+    await _save();
   }
 
   Future<void> _save() async {
     try {
-      if (failureBatches.isEmpty) {
+      if (failureItems.isEmpty) {
         if (_file.existsSync()) {
           _file.deleteSync();
         }
         return;
       }
       await _file.writeAsString(jsonEncode({
-        "version": 2,
+        "version": 3,
         "updatedAt": DateTime.now().millisecondsSinceEpoch,
-        "batches": [for (var batch in failureBatches) batch.toJson()],
+        "items": [for (var item in failureItems) item.toJson()],
       }));
     } catch (e, s) {
       LogManager.addLog(
