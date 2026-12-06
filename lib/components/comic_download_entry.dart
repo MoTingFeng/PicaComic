@@ -173,7 +173,9 @@ Future<DownloadEnqueueOutcome> downloadComicDirectly({
 /// (展开时才请求)。处理过程中可中断, 剩余的不再入队。
 Future<void> downloadComicsDirectly(
     List<DownloadEnqueueRequest> requests,
-  {void Function()? onConfirmed}) async {
+  {void Function()? onConfirmed,
+  /// 不为空时表示这次是「重试某一批失败项」, 成功后替换那条历史记录
+  int? replacesFailureBatchAt}) async {
   if (requests.isEmpty) {
     showToast(message: "所选漫画不支持直接下载".tl);
     return;
@@ -185,7 +187,8 @@ Future<void> downloadComicsDirectly(
   onConfirmed?.call();
   var batch = DownloadEnqueueBatch(requests);
   await DownloadEnqueueStore.instance.recordBatch(batch);
-  await _presentBatch(batch, runNow: true);
+  await _presentBatch(batch,
+      runNow: true, replacesAt: replacesFailureBatchAt);
 }
 
 /// 重新打开最近一次批量入队面板(下载页入口): 只回看每本的状态, 不重复处理
@@ -197,22 +200,33 @@ void openLastBatchPanel() {
   unawaited(_presentBatch(batch, runNow: false));
 }
 
-/// 重试落盘的入队失败项(下载页入口, 重启后也能用)
+/// 重试最新一批落盘的入队失败项(下载页顶部入口, 重启后也能用)
 Future<void> retryPendingEnqueueFailures() async {
-  var failures = DownloadEnqueueStore.instance.pendingFailures;
-  if (failures.isEmpty) {
+  var batch = DownloadEnqueueStore.instance.latestFailureBatch;
+  if (batch == null) {
     return;
   }
-  await downloadComicsDirectly(
-      [for (var failure in failures) failure.request]);
+  await retryEnqueueFailures(batch);
+}
+
+/// 重试指定某一批失败项(下载页历史列表里逐条重试)
+Future<void> retryEnqueueFailures(EnqueueFailureBatch failureBatch) async {
+  var requests = failureBatch.requests;
+  if (requests.isEmpty) {
+    return;
+  }
+  await downloadComicsDirectly(requests,
+      replacesFailureBatchAt: failureBatch.at);
 }
 
 /// 展示批量入队面板; [runNow] 为 true 时顺便把整批处理一遍。
 ///
 /// 面板状态都在 [batch] 里, 所以同一批可以被重新打开回看。
 Future<void> _presentBatch(DownloadEnqueueBatch batch,
-    {required bool runNow}) async {
+    {required bool runNow, int? replacesAt}) async {
   BuildContext? panelContext;
+  /// 这一批的失败记录目前在历史里的批号; 同一批再次处理(重试失败项)时替换它
+  int? recordedAt = replacesAt;
   var panelClosed = false;
   void closePanel(BuildContext dialogContext) {
     panelClosed = true;
@@ -249,7 +263,9 @@ Future<void> _presentBatch(DownloadEnqueueBatch batch,
       }
     }
     batch.currentIndex.value = -1;
-    await DownloadEnqueueStore.instance.recordBatch(batch);
+    await DownloadEnqueueStore.instance.recordBatch(batch,
+        replacesAt: recordedAt);
+    recordedAt = DownloadEnqueueStore.instance.lastBatchFailureAt;
   }
 
   /// 全部处理完且没有失败时自动收起面板

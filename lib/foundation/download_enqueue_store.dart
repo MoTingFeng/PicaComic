@@ -88,33 +88,116 @@ class DownloadEnqueueBatch {
   bool get anyFailed =>
       outcomes.value.any((e) => e?.result == DownloadEnqueueResult.failed);
 
-  /// 失败项下标(供「重试失败项」)
+  /// 失败项下标(供面板里的「重试失败项」)
   List<int> get failedIndices => [
         for (var i = 0; i < outcomes.value.length; i++)
           if (outcomes.value[i]?.result == DownloadEnqueueResult.failed) i,
       ];
 }
 
+/// 某一批入队里失败的条目(落盘, 跨重启保留)。
+///
+/// [at] 是这批失败记录的时间戳, 同时当作批次标识: 重试某一批时用它替换旧记录。
+class EnqueueFailureBatch {
+  EnqueueFailureBatch(this.at, this.items);
+
+  final int at;
+
+  final List<({DownloadEnqueueRequest request, String message})> items;
+
+  int get count => items.length;
+
+  List<DownloadEnqueueRequest> get requests =>
+      [for (var item in items) item.request];
+
+  Map<String, dynamic> toJson() => {
+        "at": at,
+        "items": [
+          for (var item in items)
+            {
+              "key": item.request.key,
+              "target": item.request.target,
+              "title": item.request.title,
+              "message": item.message,
+            }
+        ],
+      };
+
+  static EnqueueFailureBatch? tryParse(dynamic json) {
+    if (json is! Map) {
+      return null;
+    }
+    var at = json["at"] is int ? json["at"] as int : 0;
+    var rawItems = json["items"];
+    if (rawItems is! List) {
+      return null;
+    }
+    var items = <({DownloadEnqueueRequest request, String message})>[];
+    for (var item in rawItems) {
+      if (item is! Map) {
+        continue;
+      }
+      var key = item["key"];
+      var target = item["target"];
+      if (key is! String || target is! String) {
+        continue;
+      }
+      items.add((
+        request: (
+          key: key,
+          target: target,
+          title: item["title"] is String ? item["title"] as String : "",
+        ),
+        message: item["message"] is String ? item["message"] as String : "",
+      ));
+    }
+    if (items.isEmpty) {
+      return null;
+    }
+    return EnqueueFailureBatch(at, items);
+  }
+}
+
 /// 批量入队结果的仓库。
 ///
 /// 两件事:
 /// 1. 最近一次批量会话留在内存里 —— 面板关掉后可以从下载页重新打开回看;
-/// 2. 失败项落盘 —— 重启后仍然能在下载页看到「上次入队失败 N 本」并一键重试。
+/// 2. 失败项按批落盘并保留最近若干批 —— 重启后仍能在下载页看到并逐批重试
+///    (不再像第一版那样被下一批直接覆盖)。
 class DownloadEnqueueStore {
   DownloadEnqueueStore._();
 
   static final DownloadEnqueueStore instance = DownloadEnqueueStore._();
 
+  /// 最多保留多少批失败记录
+  static const maxFailureBatches = 20;
+
+  /// 下载页最多展示几条历史(不含当前内存里这一批)
+  static const maxHistoryRows = 3;
+
   /// 最近一次批量入队(仅内存)
   DownloadEnqueueBatch? lastBatch;
 
-  /// 落盘的失败项
-  List<({DownloadEnqueueRequest request, String message, int at})>
-      pendingFailures = [];
+  /// 落盘的失败记录, 最新的在前
+  List<EnqueueFailureBatch> failureBatches = [];
+
+  /// 最近一次批量记录对应的失败批次时间。
+  /// 用来在历史列表里排除它: 它已经由顶部的「上次入队」那一行表示了。
+  int? lastBatchFailureAt;
 
   bool _loaded = false;
 
   File get _file => File("${App.dataPath}/download_enqueue_failures.json");
+
+  /// 除当前这批之外的历史记录(最新在前, 最多 [maxHistoryRows] 条)
+  List<EnqueueFailureBatch> get historyRows => failureBatches
+      .where((batch) => batch.at != lastBatchFailureAt)
+      .take(maxHistoryRows)
+      .toList();
+
+  /// 最新一批失败条目(顶部「重试失败项」用)
+  EnqueueFailureBatch? get latestFailureBatch =>
+      failureBatches.isEmpty ? null : failureBatches.first;
 
   /// 读一次就够了; 失败不影响功能(只影响入口显示)
   Future<void> load() async {
@@ -130,77 +213,74 @@ class DownloadEnqueueStore {
       if (json is! Map) {
         return;
       }
-      var items = json["items"];
-      if (items is! List) {
-        return;
-      }
-      var parsed = <({DownloadEnqueueRequest request, String message, int at})>[];
-      for (var item in items) {
-        if (item is! Map) {
-          continue;
+      var batches = json["batches"];
+      if (batches is List) {
+        for (var item in batches) {
+          var batch = EnqueueFailureBatch.tryParse(item);
+          if (batch != null) {
+            failureBatches.add(batch);
+          }
         }
-        var key = item["key"];
-        var target = item["target"];
-        if (key is! String || target is! String) {
-          continue;
+      } else if (json["items"] is List) {
+        // 兼容 4.10.5 的旧格式: {"updatedAt":..., "items":[...]}, 只有一批
+        var legacy = EnqueueFailureBatch.tryParse({
+          "at": json["updatedAt"] is int ? json["updatedAt"] : 0,
+          "items": json["items"],
+        });
+        if (legacy != null) {
+          failureBatches.add(legacy);
         }
-        parsed.add((
-          request: (
-            key: key,
-            target: target,
-            title: item["title"] is String ? item["title"] as String : "",
-          ),
-          message: item["message"] is String ? item["message"] as String : "",
-          at: item["at"] is int ? item["at"] as int : 0,
-        ));
       }
-      pendingFailures = parsed;
+      failureBatches.sort((a, b) => b.at.compareTo(a.at));
     } catch (e, s) {
       LogManager.addLog(
           LogLevel.error, "Download", "读取入队失败记录失败(忽略): $e\n$s");
     }
   }
 
-  /// 记录一次批量结果: 更新内存会话, 并用这一批的失败项覆盖落盘内容
-  Future<void> recordBatch(DownloadEnqueueBatch batch) async {
+  /// 记录一次批量结果。
+  ///
+  /// [replacesAt] 不为空时表示这是一次「重试某一批」: 用它替换掉那条旧记录,
+  /// 免得同一批被反复重试后历史里堆满同样的失败项。
+  Future<void> recordBatch(DownloadEnqueueBatch batch, {int? replacesAt}) async {
     lastBatch = batch;
-    var failures =
-        <({DownloadEnqueueRequest request, String message, int at})>[];
-    var now = DateTime.now().millisecondsSinceEpoch;
+    var at = DateTime.now().millisecondsSinceEpoch;
+    var failures = <({DownloadEnqueueRequest request, String message})>[];
     for (var i = 0; i < batch.requests.length; i++) {
       var outcome = batch.outcomes.value[i];
       if (outcome?.result == DownloadEnqueueResult.failed) {
         failures.add((
           request: batch.requests[i],
           message: outcome?.message ?? "",
-          at: now,
         ));
       }
     }
-    pendingFailures = failures;
+    if (replacesAt != null) {
+      failureBatches.removeWhere((item) => item.at == replacesAt);
+    }
+    lastBatchFailureAt = null;
+    if (failures.isNotEmpty) {
+      failureBatches.insert(0, EnqueueFailureBatch(at, failures));
+      lastBatchFailureAt = at;
+      if (failureBatches.length > maxFailureBatches) {
+        failureBatches = failureBatches.take(maxFailureBatches).toList();
+      }
+    }
     await _save();
   }
 
   Future<void> _save() async {
     try {
-      if (pendingFailures.isEmpty) {
+      if (failureBatches.isEmpty) {
         if (_file.existsSync()) {
           _file.deleteSync();
         }
         return;
       }
       await _file.writeAsString(jsonEncode({
+        "version": 2,
         "updatedAt": DateTime.now().millisecondsSinceEpoch,
-        "items": [
-          for (var failure in pendingFailures)
-            {
-              "key": failure.request.key,
-              "target": failure.request.target,
-              "title": failure.request.title,
-              "message": failure.message,
-              "at": failure.at,
-            }
-        ],
+        "batches": [for (var batch in failureBatches) batch.toJson()],
       }));
     } catch (e, s) {
       LogManager.addLog(

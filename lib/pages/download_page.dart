@@ -299,29 +299,19 @@ class DownloadPage extends StatelessWidget {
     ];
   }
 
-  /// 上次批量入队的入口: 面板关掉/App 重启之后, 仍能回看结果并重试失败项。
+  /// 上次批量入队的入口: 面板关掉/App 重启之后, 仍能回看结果并逐批重试失败项。
   ///
   /// - 面板状态在内存里: 「查看」重新打开同一个面板(每本状态 + 逐话页数都在)
-  /// - 失败项落盘: 「重试失败项」会把它们重新走一遍入队流程
+  /// - 失败项按批落盘并保留最近若干批: 老记录不会被新一批覆盖, 可以逐条重试
   Widget? buildEnqueueHistory(
       BuildContext context, DownloadPageLogic logic) {
     var store = DownloadEnqueueStore.instance;
     var batch = store.lastBatch;
-    var failures = store.pendingFailures;
-    if (batch == null && failures.isEmpty) {
+    if (batch == null && store.failureBatches.isEmpty) {
       return null;
     }
     var scheme = Theme.of(context).colorScheme;
-    var text = "";
-    if (batch != null) {
-      text = "上次入队：入队 @a · 跳过 @b · 失败 @c".tlParams({
-        "a": "${batch.count(DownloadEnqueueResult.queued)}",
-        "b": "${batch.count(DownloadEnqueueResult.skipped)}",
-        "c": "${batch.count(DownloadEnqueueResult.failed)}",
-      });
-    } else {
-      text = "上次入队失败 @c 本".tlParams({"c": "${failures.length}"});
-    }
+    var rows = store.historyRows;
     return SliverToBoxAdapter(
       child: Padding(
         padding: const EdgeInsets.fromLTRB(12, 4, 12, 8),
@@ -330,35 +320,85 @@ class DownloadPage extends StatelessWidget {
           borderRadius: BorderRadius.circular(12),
           child: Padding(
             padding: const EdgeInsets.fromLTRB(12, 6, 6, 6),
-            child: Row(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
               children: [
-                Icon(Icons.playlist_add_check_circle_outlined,
-                    size: 18, color: scheme.primary),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(text,
-                      style: TextStyle(fontSize: 12, color: scheme.outline)),
-                ),
-                if (batch != null)
-                  TextButton(
-                    onPressed: openLastBatchPanel,
-                    child: Text("查看".tl),
-                  ),
-                if (failures.isNotEmpty)
-                  TextButton(
-                    onPressed: () async {
-                      await retryPendingEnqueueFailures();
-                      logic.update();
-                    },
-                    child: Text("重试失败项 (@a)".tlParams({
-                      "a": "${failures.length}",
-                    })),
-                  ),
+                if (batch != null) _buildLatestEnqueueRow(context, logic, batch),
+                for (var failure in rows)
+                  _buildEnqueueHistoryRow(context, logic, failure),
               ],
             ),
           ),
         ),
       ),
+    );
+  }
+
+  /// 顶部一行: 最近一次入队(内存里的会话)的汇总
+  Widget _buildLatestEnqueueRow(
+      BuildContext context, DownloadPageLogic logic, DownloadEnqueueBatch batch) {
+    var scheme = Theme.of(context).colorScheme;
+    var failed = batch.count(DownloadEnqueueResult.failed);
+    var text = "上次入队：入队 @a · 跳过 @b · 失败 @c".tlParams({
+      "a": "${batch.count(DownloadEnqueueResult.queued)}",
+      "b": "${batch.count(DownloadEnqueueResult.skipped)}",
+      "c": "$failed",
+    });
+    return Row(
+      children: [
+        Icon(Icons.playlist_add_check_circle_outlined,
+            size: 18, color: scheme.primary),
+        const SizedBox(width: 8),
+        Expanded(
+          child: Text(text,
+              style: TextStyle(fontSize: 12, color: scheme.outline)),
+        ),
+        TextButton(onPressed: openLastBatchPanel, child: Text("查看".tl)),
+        if (failed > 0)
+          TextButton(
+            onPressed: () async {
+              await retryPendingEnqueueFailures();
+              logic.update();
+            },
+            child: Text("重试失败项 (@a)".tlParams({"a": "$failed"})),
+          ),
+      ],
+    );
+  }
+
+  /// 历史行: 某一批失败记录 + 单独重试(重试成功后这条会被新结果替换)
+  Widget _buildEnqueueHistoryRow(BuildContext context,
+      DownloadPageLogic logic, EnqueueFailureBatch failure) {
+    var scheme = Theme.of(context).colorScheme;
+    var time = DateTime.fromMillisecondsSinceEpoch(failure.at);
+    String two(int v) => v.toString().padLeft(2, "0");
+    var when =
+        "${two(time.month)}-${two(time.day)} ${two(time.hour)}:${two(time.minute)}";
+    var firstTitle = failure.items.first.request.title.replaceAll("\n", "");
+    return Row(
+      children: [
+        Icon(Icons.history, size: 16, color: scheme.outline),
+        const SizedBox(width: 8),
+        Expanded(
+          child: Text(
+            "@t · 失败 @c 本 · @n".tlParams({
+              "t": when,
+              "c": "${failure.count}",
+              "n": firstTitle,
+            }),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(fontSize: 11, color: scheme.outline),
+          ),
+        ),
+        TextButton(
+          onPressed: () async {
+            await retryEnqueueFailures(failure);
+            logic.update();
+          },
+          child: Text("重试".tl),
+        ),
+      ],
     );
   }
 
