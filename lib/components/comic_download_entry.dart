@@ -3,54 +3,6 @@ part of 'components.dart';
 /// 没有章节概念的内置源：一本即全部内容。
 const _wholeComicSources = {'ehentai', 'hitomi', 'htmanga', 'nhentai'};
 
-/// 单本漫画加入下载队列的结果, 用于批量下载时逐条展示。
-enum DownloadEnqueueResult {
-  /// 已加入下载队列
-  queued,
-
-  /// 已下载过、已在队列中、或用户取消
-  skipped,
-
-  /// 拉取信息失败, 或该源不支持
-  failed,
-}
-
-/// 单本漫画的处理结果 + 展示用的信息。
-class DownloadEnqueueOutcome {
-  const DownloadEnqueueOutcome(
-    this.result, {
-    this.epCount,
-    this.pageCount,
-    this.epIds,
-    this.message,
-  });
-
-  final DownloadEnqueueResult result;
-
-  /// 话数(整本源恒为 1)
-  final int? epCount;
-
-  /// 总页数; 源未提供时为 null(例如禁漫)
-  final int? pageCount;
-
-  /// 逐话标识, 供展开时按需查询每话页数; 整本源为 null
-  final List<String>? epIds;
-
-  /// 失败原因
-  final String? message;
-
-  String get summary {
-    var parts = <String>[];
-    if (epCount != null) {
-      parts.add(epCount! <= 1 ? "1话".tl : "@c话".tlParams({"c": "$epCount"}));
-    }
-    if (pageCount != null) {
-      parts.add("@cP".tlParams({"c": "$pageCount"}));
-    }
-    return parts.join(" · ");
-  }
-}
-
 /// 下载标识规则, 与 [FavoriteItem.toDownloadId] 保持一致。
 String _downloadIdOf(String sourceKey, String target) {
   switch (sourceKey) {
@@ -220,7 +172,7 @@ Future<DownloadEnqueueOutcome> downloadComicDirectly({
 /// 面板列出每一本漫画及其状态与话数/页数, 每本可展开查看逐话页数
 /// (展开时才请求)。处理过程中可中断, 剩余的不再入队。
 Future<void> downloadComicsDirectly(
-    List<({String key, String target, String title})> requests,
+    List<DownloadEnqueueRequest> requests,
   {void Function()? onConfirmed}) async {
   if (requests.isEmpty) {
     showToast(message: "所选漫画不支持直接下载".tl);
@@ -231,34 +183,36 @@ Future<void> downloadComicsDirectly(
   }
   // 确认通过才通知调用方(如退出多选); 用户取消则完全不动
   onConfirmed?.call();
+  var batch = DownloadEnqueueBatch(requests);
+  await DownloadEnqueueStore.instance.recordBatch(batch);
+  await _presentBatch(batch, runNow: true);
+}
 
-  var progress = ValueNotifier<List<DownloadEnqueueOutcome?>>(
-      List<DownloadEnqueueOutcome?>.filled(requests.length, null));
-  var currentIndex = ValueNotifier<int>(-1);
-  var running = ValueNotifier<bool>(true);
-  var cancelled = false;
-
-  /// 依次处理指定索引(首次为全量, 重试时只传失败项)
-  Future<void> runIndices(List<int> indices) async {
-    for (var i in indices) {
-      if (cancelled) {
-        break;
-      }
-      currentIndex.value = i;
-      var outcome = await downloadComicDirectly(
-        sourceKey: requests[i].key,
-        target: requests[i].target,
-        title: requests[i].title,
-        selectChapter: false,
-        silent: true,
-      );
-      var next = List<DownloadEnqueueOutcome?>.from(progress.value);
-      next[i] = outcome;
-      progress.value = next;
-    }
-    currentIndex.value = -1;
+/// 重新打开最近一次批量入队面板(下载页入口): 只回看每本的状态, 不重复处理
+void openLastBatchPanel() {
+  var batch = DownloadEnqueueStore.instance.lastBatch;
+  if (batch == null) {
+    return;
   }
+  unawaited(_presentBatch(batch, runNow: false));
+}
 
+/// 重试落盘的入队失败项(下载页入口, 重启后也能用)
+Future<void> retryPendingEnqueueFailures() async {
+  var failures = DownloadEnqueueStore.instance.pendingFailures;
+  if (failures.isEmpty) {
+    return;
+  }
+  await downloadComicsDirectly(
+      [for (var failure in failures) failure.request]);
+}
+
+/// 展示批量入队面板; [runNow] 为 true 时顺便把整批处理一遍。
+///
+/// 面板状态都在 [batch] 里, 所以同一批可以被重新打开回看。
+Future<void> _presentBatch(DownloadEnqueueBatch batch,
+    {required bool runNow}) async {
+  BuildContext? panelContext;
   var panelClosed = false;
   void closePanel(BuildContext dialogContext) {
     panelClosed = true;
@@ -267,50 +221,87 @@ Future<void> downloadComicsDirectly(
     }
   }
 
-  showDialog(
+  /// 依次处理指定下标(首次是全量, 重试时只传失败项), 结束后把失败项落盘
+  Future<void> process(List<int> indices) async {
+    for (var i in indices) {
+      if (batch.cancelled) {
+        break;
+      }
+      batch.currentIndex.value = i;
+      var request = batch.requests[i];
+      var outcome = await downloadComicDirectly(
+        sourceKey: request.key,
+        target: request.target,
+        title: request.title,
+        selectChapter: false,
+        silent: true,
+      );
+      var next = List<DownloadEnqueueOutcome?>.from(batch.outcomes.value);
+      next[i] = outcome;
+      batch.outcomes.value = next;
+      if (outcome.result == DownloadEnqueueResult.failed) {
+        // 以前入队失败既不落盘也不写日志, 面板一关就再也查不到
+        LogManager.addLog(
+            LogLevel.error,
+            "Download",
+            "入队失败 ${request.key}/${request.target} 「${request.title}」: "
+                "${outcome.message ?? "未知原因"}");
+      }
+    }
+    batch.currentIndex.value = -1;
+    await DownloadEnqueueStore.instance.recordBatch(batch);
+  }
+
+  /// 全部处理完且没有失败时自动收起面板
+  void autoCloseIfAllDone() {
+    if (panelClosed || batch.cancelled || panelContext == null) {
+      return;
+    }
+    if (batch.allDone && !batch.anyFailed) {
+      closePanel(panelContext!);
+    }
+  }
+
+  unawaited(showDialog(
     context: App.globalContext!,
     barrierDismissible: false,
-    builder: (dialogContext) => _BatchDownloadPanel(
-      requests: requests,
-      progress: progress,
-      currentIndex: currentIndex,
-      running: running,
-      onCancel: () => cancelled = true,
-      onClose: () => closePanel(dialogContext),
-      onRetry: (indices) async {
-        // 之前若点过「中断」, cancelled 会停在 true, 这里必须复位才能继续处理
-        cancelled = false;
-        running.value = true;
-        await runIndices(indices);
-        running.value = false;
-        // 重试完全部成功时同样自动收起, 有失败项则留着供再次重试
-        if (!panelClosed && !cancelled) {
-          var allDone = progress.value.every((e) => e != null);
-          var anyFailed =
-              progress.value.any((e) => e?.result == DownloadEnqueueResult.failed);
-          if (allDone && !anyFailed) {
-            closePanel(dialogContext);
-          }
-        }
-      },
-    ),
-  );
+    builder: (dialogContext) {
+      panelContext = dialogContext;
+      return _BatchDownloadPanel(
+        requests: batch.requests,
+        progress: batch.outcomes,
+        currentIndex: batch.currentIndex,
+        running: batch.running,
+        onCancel: () => batch.cancelled = true,
+        onClose: () => closePanel(dialogContext),
+        onRetry: (indices) async {
+          // 之前若点过「中断」, cancelled 会停在 true, 这里必须复位才能继续处理
+          batch.cancelled = false;
+          batch.running.value = true;
+          await process(indices);
+          batch.running.value = false;
+          // 重试完全部成功时同样自动收起, 有失败项则留着供再次重试
+          autoCloseIfAllDone();
+        },
+      );
+    },
+  ));
 
-  await runIndices(List<int>.generate(requests.length, (i) => i));
-  running.value = false;
+  if (!runNow) {
+    return;
+  }
+
+  batch.running.value = true;
+  await process(List<int>.generate(batch.requests.length, (i) => i));
+  batch.running.value = false;
   // 全部入队且没有失败、用户也没主动操作面板时自动关闭,
   // 不再残留一个"确认完还挂着"的进度框
-  if (!panelClosed && !cancelled) {
-    var allDone = progress.value.every((e) => e != null);
-    var anyFailed =
-        progress.value.any((e) => e?.result == DownloadEnqueueResult.failed);
-    if (allDone && !anyFailed) {
-      // 稍等片刻让最终状态渲染出来再收起
-      await Future.delayed(const Duration(milliseconds: 600));
-      // 延迟期间用户可能点了中断或后台运行, 复查后再关
-      if (!panelClosed && !cancelled) {
-        App.globalBack();
-      }
+  if (!panelClosed && !batch.cancelled && batch.allDone && !batch.anyFailed) {
+    // 稍等片刻让最终状态渲染出来再收起
+    await Future.delayed(const Duration(milliseconds: 600));
+    // 延迟期间用户可能点了中断或后台运行, 复查后再关
+    if (!panelClosed && !batch.cancelled && panelContext != null) {
+      closePanel(panelContext!);
     }
   }
 }

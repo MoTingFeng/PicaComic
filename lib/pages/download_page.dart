@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:pica_comic/base.dart';
 import 'package:pica_comic/comic_source/comic_source.dart';
+import 'package:pica_comic/foundation/download_enqueue_store.dart';
 import 'package:pica_comic/foundation/history.dart';
 import 'package:pica_comic/foundation/read_positions.dart';
 import 'package:pica_comic/network/app_dio.dart';
@@ -291,7 +292,74 @@ class DownloadPage extends StatelessWidget {
     logic.find();
     // comics 已经是「当前源筛选 + 关键字」过滤后的结果, 直接整块铺网格;
     // 全选/全选已看过/删除/导出都基于 comics, 天然只作用于当前选中的源
-    return [buildGrid(context, logic, 0, logic.comics.length)];
+    var history = buildEnqueueHistory(context, logic);
+    return [
+      if (history != null) history,
+      buildGrid(context, logic, 0, logic.comics.length)
+    ];
+  }
+
+  /// 上次批量入队的入口: 面板关掉/App 重启之后, 仍能回看结果并重试失败项。
+  ///
+  /// - 面板状态在内存里: 「查看」重新打开同一个面板(每本状态 + 逐话页数都在)
+  /// - 失败项落盘: 「重试失败项」会把它们重新走一遍入队流程
+  Widget? buildEnqueueHistory(
+      BuildContext context, DownloadPageLogic logic) {
+    var store = DownloadEnqueueStore.instance;
+    var batch = store.lastBatch;
+    var failures = store.pendingFailures;
+    if (batch == null && failures.isEmpty) {
+      return null;
+    }
+    var scheme = Theme.of(context).colorScheme;
+    var text = "";
+    if (batch != null) {
+      text = "上次入队：入队 @a · 跳过 @b · 失败 @c".tlParams({
+        "a": "${batch.count(DownloadEnqueueResult.queued)}",
+        "b": "${batch.count(DownloadEnqueueResult.skipped)}",
+        "c": "${batch.count(DownloadEnqueueResult.failed)}",
+      });
+    } else {
+      text = "上次入队失败 @c 本".tlParams({"c": "${failures.length}"});
+    }
+    return SliverToBoxAdapter(
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(12, 4, 12, 8),
+        child: Material(
+          color: scheme.surfaceContainerHighest,
+          borderRadius: BorderRadius.circular(12),
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(12, 6, 6, 6),
+            child: Row(
+              children: [
+                Icon(Icons.playlist_add_check_circle_outlined,
+                    size: 18, color: scheme.primary),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(text,
+                      style: TextStyle(fontSize: 12, color: scheme.outline)),
+                ),
+                if (batch != null)
+                  TextButton(
+                    onPressed: openLastBatchPanel,
+                    child: Text("查看".tl),
+                  ),
+                if (failures.isNotEmpty)
+                  TextButton(
+                    onPressed: () async {
+                      await retryPendingEnqueueFailures();
+                      logic.update();
+                    },
+                    child: Text("重试失败项 (@a)".tlParams({
+                      "a": "${failures.length}",
+                    })),
+                  ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
   }
 
   Widget buildGrid(
@@ -425,6 +493,8 @@ class DownloadPage extends StatelessWidget {
   }
 
   Future<void> getComics(DownloadPageLogic logic) async {
+    // 批量入队的失败记录落盘在本地: 重启 App 后下载页也要有入口能回看/重试
+    await DownloadEnqueueStore.instance.load();
     var order = '', direction = 'desc';
     switch (appdata.settings[26][0]) {
       case "0":
