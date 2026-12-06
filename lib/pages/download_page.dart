@@ -334,9 +334,57 @@ class DownloadPage extends StatelessWidget {
     );
   }
 
+  /// 常驻入口点开的内容: 最近一次入队 + 最近几条失败历史。
+  ///
+  /// 顶部横幅只在有记录时出现, 所以另给一个 appbar 入口(有失败项时带角标),
+  /// 免得用户"找不到那个按钮"。
+  void showEnqueueHistory(BuildContext context, DownloadPageLogic logic) {
+    var store = DownloadEnqueueStore.instance;
+    var batch = store.lastBatch;
+    var rows = store.historyRows;
+    showDialog(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text("批量入队记录".tl),
+        contentPadding: const EdgeInsets.fromLTRB(8, 8, 8, 0),
+        content: SizedBox(
+          width: 420,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (batch != null)
+                _buildLatestEnqueueRow(context, logic, batch,
+                    beforeAction: () => Navigator.of(dialogContext).pop()),
+              for (var failure in rows)
+                _buildEnqueueHistoryRow(context, logic, failure,
+                    beforeAction: () => Navigator.of(dialogContext).pop()),
+              if (batch == null && rows.isEmpty)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(12, 4, 12, 16),
+                  child: Text(
+                    "还没有批量入队记录。在漫画列表里多选 → 下载 之后，这里会保留每批的结果和失败项（失败项重启后也还在，可以逐条重试）。".tl,
+                    style: TextStyle(
+                        fontSize: 12,
+                        color: Theme.of(context).colorScheme.outline),
+                  ),
+                ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(),
+            child: Text("关闭".tl),
+          ),
+        ],
+      ),
+    );
+  }
+
   /// 顶部一行: 最近一次入队(内存里的会话)的汇总
   Widget _buildLatestEnqueueRow(
-      BuildContext context, DownloadPageLogic logic, DownloadEnqueueBatch batch) {
+      BuildContext context, DownloadPageLogic logic, DownloadEnqueueBatch batch,
+      {void Function()? beforeAction}) {
     var scheme = Theme.of(context).colorScheme;
     var failed = batch.count(DownloadEnqueueResult.failed);
     var text = "上次入队：入队 @a · 跳过 @b · 失败 @c".tlParams({
@@ -353,10 +401,16 @@ class DownloadPage extends StatelessWidget {
           child: Text(text,
               style: TextStyle(fontSize: 12, color: scheme.outline)),
         ),
-        TextButton(onPressed: openLastBatchPanel, child: Text("查看".tl)),
+        TextButton(
+            onPressed: () {
+              beforeAction?.call();
+              openLastBatchPanel();
+            },
+            child: Text("查看".tl)),
         if (failed > 0)
           TextButton(
             onPressed: () async {
+              beforeAction?.call();
               await retryPendingEnqueueFailures();
               logic.update();
             },
@@ -368,7 +422,8 @@ class DownloadPage extends StatelessWidget {
 
   /// 历史行: 某一批失败记录 + 单独重试(重试成功后这条会被新结果替换)
   Widget _buildEnqueueHistoryRow(BuildContext context,
-      DownloadPageLogic logic, EnqueueFailureBatch failure) {
+      DownloadPageLogic logic, EnqueueFailureBatch failure,
+      {void Function()? beforeAction}) {
     var scheme = Theme.of(context).colorScheme;
     var time = DateTime.fromMillisecondsSinceEpoch(failure.at);
     String two(int v) => v.toString().padLeft(2, "0");
@@ -393,6 +448,7 @@ class DownloadPage extends StatelessWidget {
         ),
         TextButton(
           onPressed: () async {
+            beforeAction?.call();
             await retryEnqueueFailures(failure);
             logic.update();
           },
@@ -1003,6 +1059,21 @@ class DownloadPage extends StatelessWidget {
                 logic.refresh();
               }
             },
+          ),
+        ),
+      if (!logic.selecting && !logic.searchMode)
+        Tooltip(
+          message: "批量入队记录".tl,
+          child: IconButton(
+            // 常驻入口: 之前只在有记录时显示一条横幅, 没数据就完全看不到入口
+            icon: Badge(
+              isLabelVisible:
+                  DownloadEnqueueStore.instance.failureBatches.isNotEmpty,
+              label: Text(
+                  "${DownloadEnqueueStore.instance.failureBatches.fold<int>(0, (sum, batch) => sum + batch.count)}"),
+              child: const Icon(Icons.playlist_add_check_circle_outlined),
+            ),
+            onPressed: () => showEnqueueHistory(context, logic),
           ),
         ),
       if (!logic.selecting && !logic.searchMode)
