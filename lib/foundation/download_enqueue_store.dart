@@ -158,6 +158,41 @@ class EnqueueFailureBatch {
   }
 }
 
+/// 重试对账(纯函数, 便于测试): 本轮失败项 + 旧记录里本轮**没处理到**的项。
+///
+/// 「处理到」的判据是本轮 outcomes 对应下标非 null —— 无论成功还是失败,
+/// 都由本轮结果取代旧条目; 没处理到的(中途中断、或那些重试也不会成功的项)保留。
+/// 以前是整条删除旧记录, 于是「点重试 → 面板里点中断」会直接把失败记录弄丢。
+List<({DownloadEnqueueRequest request, String message})> mergeFailureItems({
+  required List<({DownloadEnqueueRequest request, String message})> previous,
+  required List<DownloadEnqueueRequest> requests,
+  required List<DownloadEnqueueOutcome?> outcomes,
+}) {
+  var result = <({DownloadEnqueueRequest request, String message})>[];
+  for (var i = 0; i < requests.length; i++) {
+    var outcome = outcomes[i];
+    if (outcome?.result == DownloadEnqueueResult.failed) {
+      result.add((request: requests[i], message: outcome?.message ?? ""));
+    }
+  }
+  for (var item in previous) {
+    var index = -1;
+    for (var i = 0; i < requests.length; i++) {
+      if (requests[i].key == item.request.key &&
+          requests[i].target == item.request.target) {
+        index = i;
+        break;
+      }
+    }
+    // 本轮处理过(成功或失败) → 已被本轮结果取代, 不再保留旧条目
+    if (index >= 0 && outcomes[index] != null) {
+      continue;
+    }
+    result.add(item);
+  }
+  return result;
+}
+
 /// 批量入队结果的仓库。
 ///
 /// 两件事:
@@ -238,35 +273,52 @@ class DownloadEnqueueStore {
     }
   }
 
-  /// 记录一次批量结果。
+  /// 记录一次批量结果, 返回本次新写入的失败批次时间(没有失败项时返回 null)。
   ///
-  /// [replacesAt] 不为空时表示这是一次「重试某一批」: 用它替换掉那条旧记录,
-  /// 免得同一批被反复重试后历史里堆满同样的失败项。
-  Future<void> recordBatch(DownloadEnqueueBatch batch, {int? replacesAt}) async {
-    lastBatch = batch;
-    var at = DateTime.now().millisecondsSinceEpoch;
-    var failures = <({DownloadEnqueueRequest request, String message})>[];
-    for (var i = 0; i < batch.requests.length; i++) {
-      var outcome = batch.outcomes.value[i];
-      if (outcome?.result == DownloadEnqueueResult.failed) {
-        failures.add((
-          request: batch.requests[i],
-          message: outcome?.message ?? "",
-        ));
-      }
+  /// [replacesAt] 不为空表示这是一次「重试某一批」: 按 key+target **逐项对账**——
+  /// 本轮处理过的项由本轮结果取代; 本轮**没处理到**的项(中途点中断、或跳过那些
+  /// 重试也不会成功的项)继续留在记录里。以前是整条删除, 于是「点重试 →
+  /// 面板里点中断」会把原来的失败记录直接弄丢。
+  ///
+  /// [asMainSession] 为 false 时不更新 [lastBatch]: 重试批次不该顶掉
+  /// 「上次入队」那次会话, 否则顶部「查看」看到的就变成重试的这一小批了。
+  Future<int?> recordBatch(DownloadEnqueueBatch batch,
+      {int? replacesAt, bool asMainSession = true}) async {
+    if (asMainSession) {
+      lastBatch = batch;
     }
+    var at = DateTime.now().millisecondsSinceEpoch;
+    var previous = <({DownloadEnqueueRequest request, String message})>[];
+    var replacedCurrentSession = false;
     if (replacesAt != null) {
+      replacedCurrentSession = replacesAt == lastBatchFailureAt;
+      for (var item in failureBatches) {
+        if (item.at == replacesAt) {
+          previous = item.items;
+          break;
+        }
+      }
       failureBatches.removeWhere((item) => item.at == replacesAt);
     }
-    lastBatchFailureAt = null;
-    if (failures.isNotEmpty) {
-      failureBatches.insert(0, EnqueueFailureBatch(at, failures));
-      lastBatchFailureAt = at;
+    var merged = mergeFailureItems(
+      previous: previous,
+      requests: batch.requests,
+      outcomes: batch.outcomes.value,
+    );
+    if (asMainSession || replacedCurrentSession) {
+      lastBatchFailureAt = null;
+    }
+    if (merged.isNotEmpty) {
+      failureBatches.insert(0, EnqueueFailureBatch(at, merged));
+      if (asMainSession || replacedCurrentSession) {
+        lastBatchFailureAt = at;
+      }
       if (failureBatches.length > maxFailureBatches) {
         failureBatches = failureBatches.take(maxFailureBatches).toList();
       }
     }
     await _save();
+    return merged.isEmpty ? null : at;
   }
 
   Future<void> _save() async {

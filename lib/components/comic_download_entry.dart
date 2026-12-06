@@ -71,16 +71,22 @@ Future<int?> loadEpPageCount(
 }
 
 /// 确认框。[count] 为 null 表示单本下载。
-Future<bool> _confirmDownload(String title, {int? count}) async {
+Future<bool> _confirmDownload(String title,
+    {int? count, bool retry = false}) async {
   var confirmed = false;
   await showDialog(
     context: App.globalContext!,
     builder: (context) => AlertDialog(
-      title: Text(count == null ? "下载漫画".tl : "批量下载".tl),
+      title: Text(count == null
+          ? "下载漫画".tl
+          : (retry ? "重试入队".tl : "批量下载".tl)),
       content: Text(
         count == null
             ? title.replaceAll("\n", "")
-            : "@c 部漫画的全部未下载内容".tlParams({"c": "$count"}),
+            : retry
+                ? "重试 @c 本的入队(已下载的章节不会重复下载)"
+                    .tlParams({"c": "$count"})
+                : "@c 部漫画的全部未下载内容".tlParams({"c": "$count"}),
       ),
       actions: [
         TextButton(
@@ -92,7 +98,7 @@ Future<bool> _confirmDownload(String title, {int? count}) async {
             confirmed = true;
             context.pop();
           },
-          child: Text("下载".tl),
+          child: Text(retry ? "重试".tl : "下载".tl),
         ),
       ],
     ),
@@ -174,21 +180,26 @@ Future<DownloadEnqueueOutcome> downloadComicDirectly({
 Future<void> downloadComicsDirectly(
     List<DownloadEnqueueRequest> requests,
   {void Function()? onConfirmed,
-  /// 不为空时表示这次是「重试某一批失败项」, 成功后替换那条历史记录
+  /// 不为空时表示这次是「重试某一批失败项」: 逐项替换那条历史记录, 且不顶掉
+  /// 「上次入队」的会话
   int? replacesFailureBatchAt}) async {
   if (requests.isEmpty) {
     showToast(message: "所选漫画不支持直接下载".tl);
     return;
   }
-  if (!await _confirmDownload("", count: requests.length)) {
+  var retryMode = replacesFailureBatchAt != null;
+  if (!await _confirmDownload("", count: requests.length, retry: retryMode)) {
     return;
   }
   // 确认通过才通知调用方(如退出多选); 用户取消则完全不动
   onConfirmed?.call();
   var batch = DownloadEnqueueBatch(requests);
-  await DownloadEnqueueStore.instance.recordBatch(batch);
+  await DownloadEnqueueStore.instance
+      .recordBatch(batch, asMainSession: !retryMode);
   await _presentBatch(batch,
-      runNow: true, replacesAt: replacesFailureBatchAt);
+      runNow: true,
+      replacesAt: replacesFailureBatchAt,
+      asMainSession: !retryMode);
 }
 
 /// 重新打开最近一次批量入队面板(下载页入口): 只回看每本的状态, 不重复处理
@@ -210,23 +221,48 @@ Future<void> retryPendingEnqueueFailures() async {
 }
 
 /// 重试指定某一批失败项(下载页历史列表里逐条重试)
+///
+/// 「该漫画源不支持下载」这类失败重试必然再失败, 直接跳过:
+/// 它们留在记录里(对账时算「本轮没处理到」), 不会白跑一次也不刷时间。
 Future<void> retryEnqueueFailures(EnqueueFailureBatch failureBatch) async {
-  var requests = failureBatch.requests;
-  if (requests.isEmpty) {
+  var retryable = <DownloadEnqueueRequest>[];
+  var skipped = 0;
+  for (var item in failureBatch.items) {
+    if (_retryWillNotHelp(item.message)) {
+      skipped++;
+      continue;
+    }
+    retryable.add(item.request);
+  }
+  if (retryable.isEmpty) {
+    showToast(message: "这些失败重试也不会成功(原因是漫画源不支持下载)".tl);
     return;
   }
-  await downloadComicsDirectly(requests,
+  if (skipped > 0) {
+    showToast(
+        message: "已跳过 @a 项重试也不会成功的失败".tlParams({"a": "$skipped"}));
+  }
+  await downloadComicsDirectly(retryable,
       replacesFailureBatchAt: failureBatch.at);
 }
+
+/// 确定性失败: 重试没有意义
+bool _retryWillNotHelp(String message) => message.contains("不支持下载");
 
 /// 展示批量入队面板; [runNow] 为 true 时顺便把整批处理一遍。
 ///
 /// 面板状态都在 [batch] 里, 所以同一批可以被重新打开回看。
 Future<void> _presentBatch(DownloadEnqueueBatch batch,
-    {required bool runNow, int? replacesAt}) async {
+    {required bool runNow,
+    int? replacesAt,
+    bool asMainSession = true}) async {
   BuildContext? panelContext;
+  var store = DownloadEnqueueStore.instance;
   /// 这一批的失败记录目前在历史里的批号; 同一批再次处理(重试失败项)时替换它
   int? recordedAt = replacesAt;
+  if (recordedAt == null && identical(store.lastBatch, batch)) {
+    recordedAt = store.lastBatchFailureAt;
+  }
   var panelClosed = false;
   void closePanel(BuildContext dialogContext) {
     panelClosed = true;
@@ -263,9 +299,9 @@ Future<void> _presentBatch(DownloadEnqueueBatch batch,
       }
     }
     batch.currentIndex.value = -1;
-    await DownloadEnqueueStore.instance.recordBatch(batch,
-        replacesAt: recordedAt);
-    recordedAt = DownloadEnqueueStore.instance.lastBatchFailureAt;
+    // 返回本次写入的批号(没失败项时为 null): 面板里再次重试时替换这一条
+    recordedAt = await store.recordBatch(batch,
+        replacesAt: recordedAt, asMainSession: asMainSession);
   }
 
   /// 全部处理完且没有失败时自动收起面板
