@@ -244,14 +244,32 @@ class _SingleExplorePageState extends StateWithController<_SingleExplorePage> {
   }
 
   Widget buildPage() {
-    return SmoothCustomScrollView(
-      slivers: _buildPage().toList(),
+    // 多段页(「禁漫主页」就是这种)也要能多选: 一页一个选择态, 操作栏钉在顶部
+    return StateBuilder<SliverGridSelectionLogic>(
+      init: SliverGridSelectionLogic(),
+      builder: (selection) => SmoothCustomScrollView(
+        slivers: [
+          // 始终保留这一格(未选中时零高), 切换多选时不改变 sliver 数量,
+          // 免得滚动位置因为插入/移除一整条 sliver 而跳动
+          SliverToBoxAdapter(
+            child: selection.selecting
+                ? buildExploreSelectionBar(
+                    context,
+                    selection: selection,
+                    comics: [for (var part in parts!) ...part.comics],
+                    sourceKey: comicSourceKey,
+                  )
+                : const SizedBox.shrink(),
+          ),
+          ..._buildPage(selection).toList(),
+        ],
+      ),
     );
   }
 
-  Iterable<Widget> _buildPage() sync* {
+  Iterable<Widget> _buildPage(SliverGridSelectionLogic selection) sync* {
     for (var part in parts!) {
-      yield* _buildExplorePagePart(part, comicSourceKey);
+      yield* _buildExplorePagePart(part, comicSourceKey, selection);
     }
   }
 
@@ -309,7 +327,37 @@ class _MixedExplorePage extends StatefulWidget {
 
 class _MixedExplorePageState
     extends MultiPageLoadingState<_MixedExplorePage, Object> {
+  @override
+  Widget build(BuildContext context) {
+    // 混合页(如 nhentai 的混合探索页)也支持多选: 一页一个选择态
+    return StateBuilder<SliverGridSelectionLogic>(
+      init: SliverGridSelectionLogic(),
+      builder: (_) => super.build(context),
+    );
+  }
+
   Iterable<Widget> buildSlivers(BuildContext context, List<Object> data) sync* {
+    var selection = StateController.findOrNull<SliverGridSelectionLogic>();
+    if (selection != null) {
+      var allComics = <BaseComic>[];
+      for (var part in data) {
+        if (part is ExplorePagePart) {
+          allComics.addAll(part.comics);
+        } else if (part is List<BaseComic>) {
+          allComics.addAll(part);
+        }
+      }
+      yield SliverToBoxAdapter(
+        child: selection.selecting
+            ? buildExploreSelectionBar(
+                context,
+                selection: selection,
+                comics: allComics,
+                sourceKey: widget.sourceKey,
+              )
+            : const SizedBox.shrink(),
+      );
+    }
     List<BaseComic> cache = [];
     for (var part in data) {
       if (part is ExplorePagePart) {
@@ -317,11 +365,12 @@ class _MixedExplorePageState
           yield SliverGridComics(
             comics: (cache),
             sourceKey: widget.sourceKey,
+            selection: selection,
           );
           yield const SliverToBoxAdapter(child: Divider());
           cache.clear();
         }
-        yield* _buildExplorePagePart(part, widget.sourceKey);
+        yield* _buildExplorePagePart(part, widget.sourceKey, selection);
         yield const SliverToBoxAdapter(child: Divider());
       } else {
         cache.addAll(part as List<BaseComic>);
@@ -360,8 +409,47 @@ class _MixedExplorePageState
   }
 }
 
+/// 探索页多选操作栏: 全选 / 下载覆盖这一页所有分区的漫画。
+Widget buildExploreSelectionBar(
+  BuildContext context, {
+  required SliverGridSelectionLogic selection,
+  required List<BaseComic> comics,
+  required String sourceKey,
+}) {
+  var allSelected = comics.isNotEmpty &&
+      comics.every((comic) => selection.selectedIds.contains(comic.id));
+  return buildComicsSelectionBar(
+    context,
+    selectedCount: selection.selectedIds.length,
+    allSelected: allSelected,
+    onToggleAll: () {
+      if (allSelected) {
+        selection.clearSelection();
+      } else {
+        selection.selectAll(comics.map((comic) => comic.id));
+      }
+    },
+    onCancel: selection.exitSelectionMode,
+    onDownload: () {
+      var requests = <({String key, String target, String title})>[];
+      for (var comic in comics) {
+        if (selection.selectedIds.contains(comic.id)) {
+          requests
+              .add((key: sourceKey, target: comic.id, title: comic.title));
+        }
+      }
+      if (requests.isEmpty) {
+        showToast(message: "请先选择漫画".tl);
+        return;
+      }
+      downloadComicsDirectly(requests, onConfirmed: selection.exitSelectionMode);
+    },
+  );
+}
+
 Iterable<Widget> _buildExplorePagePart(
-    ExplorePagePart part, String sourceKey) sync* {
+    ExplorePagePart part, String sourceKey,
+    [SliverGridSelectionLogic? selection]) sync* {
   Widget buildTitle(ExplorePagePart part) {
     return SliverToBoxAdapter(
       child: SizedBox(
@@ -414,7 +502,8 @@ Iterable<Widget> _buildExplorePagePart(
   }
 
   Widget buildComics(ExplorePagePart part) {
-    return SliverGridComics(comics: part.comics, sourceKey: sourceKey);
+    return SliverGridComics(
+        comics: part.comics, sourceKey: sourceKey, selection: selection);
   }
 
   yield buildTitle(part);

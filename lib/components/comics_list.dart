@@ -695,35 +695,8 @@ abstract class ComicsPage<T extends BaseComic> extends StatelessWidget {
     if (logic == null || !logic.selecting) {
       return tile;
     }
-    var selected = logic.selectedIds.contains(item.id);
-    var primary = Theme.of(context).colorScheme.primary;
-    return GestureDetector(
-      onTap: () => logic.toggleSelect(item.id),
-      child: Stack(
-        children: [
-          IgnorePointer(child: tile),
-          Positioned.fill(
-            child: AnimatedContainer(
-              duration: const Duration(milliseconds: 150),
-              decoration: BoxDecoration(
-                color: selected ? primary.withOpacity(0.3) : Colors.transparent,
-                borderRadius: BorderRadius.circular(8),
-                border: selected ? Border.all(color: primary, width: 2) : null,
-              ),
-              child: selected
-                  ? Align(
-                      alignment: Alignment.topRight,
-                      child: Padding(
-                        padding: const EdgeInsets.all(4),
-                        child: Icon(Icons.check_circle, color: primary),
-                      ),
-                    )
-                  : null,
-            ),
-          ),
-        ],
-      ),
-    );
+    return buildSelectableComicTile(
+        context, tile, item.id, logic.selectedIds, logic.toggleSelect);
   }
 
   /// 多选模式下的顶部操作栏
@@ -731,57 +704,34 @@ abstract class ComicsPage<T extends BaseComic> extends StatelessWidget {
       BuildContext context, ComicsPageLogic logic, List<T> comics) {
     var allSelected =
         comics.isNotEmpty && logic.selectedIds.length >= comics.length;
-    return Material(
-      color: Theme.of(context).colorScheme.secondaryContainer,
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(12, 4, 12, 4),
-        child: Row(
-          children: [
-            Text("@a 已选".tlParams({"a": "${logic.selectedIds.length}"})),
-            const Spacer(),
-            TextButton(
-              onPressed: () {
-                if (allSelected) {
-                  logic.clearSelection();
-                } else {
-                  logic.selectAll(comics.map((e) => e.id));
-                }
-              },
-              child: Text(allSelected ? "取消全选".tl : "全选本页".tl),
-            ),
-            const SizedBox(
-              width: 4,
-            ),
-            FilledButton(
-              onPressed: () {
-                var requests = <({String key, String target, String title})>[];
-                for (var comic in comics) {
-                  if (logic.selectedIds.contains(comic.id)) {
-                    requests.add(
-                        (key: sourceKey, target: comic.id, title: comic.title));
-                  }
-                }
-                if (requests.isEmpty) {
-                  showToast(message: "请先选择漫画".tl);
-                  return;
-                }
-                // 确认下载后由回调退出多选(清空选择并收起横幅);
-                // 在确认框点取消则保留选择, 可继续调整
-                downloadComicsDirectly(requests,
-                    onConfirmed: logic.exitSelectionMode);
-              },
-              child: Text("下载".tl),
-            ),
-            const SizedBox(
-              width: 4,
-            ),
-            TextButton(
-              onPressed: () => logic.exitSelectionMode(),
-              child: Text("取消".tl),
-            ),
-          ],
-        ),
-      ),
+    return buildComicsSelectionBar(
+      context,
+      selectedCount: logic.selectedIds.length,
+      allSelected: allSelected,
+      onToggleAll: () {
+        if (allSelected) {
+          logic.clearSelection();
+        } else {
+          logic.selectAll(comics.map((e) => e.id));
+        }
+      },
+      onCancel: logic.exitSelectionMode,
+      onDownload: () {
+        var requests = <({String key, String target, String title})>[];
+        for (var comic in comics) {
+          if (logic.selectedIds.contains(comic.id)) {
+            requests
+                .add((key: sourceKey, target: comic.id, title: comic.title));
+          }
+        }
+        if (requests.isEmpty) {
+          showToast(message: "请先选择漫画".tl);
+          return;
+        }
+        // 确认下载后由回调退出多选(清空选择并收起横幅);
+        // 在确认框点取消则保留选择, 可继续调整
+        downloadComicsDirectly(requests, onConfirmed: logic.exitSelectionMode);
+      },
     );
   }
 
@@ -803,6 +753,123 @@ abstract class ComicsPage<T extends BaseComic> extends StatelessWidget {
   }
 }
 
+/// 混合布局页(多段网格, 如「禁漫主页」)上的多选状态。
+///
+/// 和 [ComicsPageLogic] 的区别: 不涉及分页和加载, 只承载选择态。
+/// 一页放一个; 长按菜单找不到 ComicsPageLogic 时回退到这个。
+class SliverGridSelectionLogic extends StateController {
+  bool selecting = false;
+
+  final Set<String> selectedIds = {};
+
+  void enterSelectionMode([String? id]) {
+    selecting = true;
+    selectedIds.clear();
+    if (id != null) {
+      selectedIds.add(id);
+    }
+    update();
+  }
+
+  void exitSelectionMode() {
+    selecting = false;
+    selectedIds.clear();
+    update();
+  }
+
+  void toggleSelect(String id) {
+    if (!selectedIds.remove(id)) {
+      selectedIds.add(id);
+    }
+    update();
+  }
+
+  void selectAll(Iterable<String> ids) {
+    selectedIds
+      ..clear()
+      ..addAll(ids);
+    update();
+  }
+
+  void clearSelection() {
+    selectedIds.clear();
+    update();
+  }
+}
+
+/// 多选态下给一格漫画套一层选择层: 点击切换选中, 选中显示描边 + 右上角对勾。
+Widget buildSelectableComicTile(BuildContext context, Widget tile, String id,
+    Set<String> selectedIds, void Function(String id) onToggle) {
+  var selected = selectedIds.contains(id);
+  var primary = Theme.of(context).colorScheme.primary;
+  return GestureDetector(
+    onTap: () => onToggle(id),
+    child: Stack(
+      children: [
+        IgnorePointer(child: tile),
+        Positioned.fill(
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 150),
+            decoration: BoxDecoration(
+              color: selected ? primary.withOpacity(0.3) : Colors.transparent,
+              borderRadius: BorderRadius.circular(8),
+              border: selected ? Border.all(color: primary, width: 2) : null,
+            ),
+            child: selected
+                ? Align(
+                    alignment: Alignment.topRight,
+                    child: Padding(
+                      padding: const EdgeInsets.all(4),
+                      child: Icon(Icons.check_circle, color: primary),
+                    ),
+                  )
+                : null,
+          ),
+        ),
+      ],
+    ),
+  );
+}
+
+/// 多选操作栏: 已选 N · 全选本页 · 下载 · 取消。
+///
+/// 普通列表页(ComicsPage)和混合布局页(多段网格)共用这一份 UI。
+Widget buildComicsSelectionBar(
+  BuildContext context, {
+  required int selectedCount,
+  required bool allSelected,
+  required void Function() onToggleAll,
+  required void Function() onDownload,
+  required void Function() onCancel,
+}) {
+  return Material(
+    color: Theme.of(context).colorScheme.secondaryContainer,
+    child: Padding(
+      padding: const EdgeInsets.fromLTRB(12, 4, 12, 4),
+      child: Row(
+        children: [
+          Text("@a 已选".tlParams({"a": "$selectedCount"})),
+          const Spacer(),
+          TextButton(
+            onPressed: onToggleAll,
+            child: Text(allSelected ? "取消全选".tl : "全选本页".tl),
+          ),
+          const SizedBox(width: 4),
+          FilledButton(
+            onPressed: onDownload,
+            child: Text("下载".tl),
+          ),
+          const SizedBox(width: 4),
+          TextButton(
+            onPressed: onCancel,
+            child: Text("取消".tl),
+          ),
+        ],
+      ),
+    ),
+  );
+}
+
 class SliverGridComicsController extends StateController {}
 
 class SliverGridComics extends StatelessWidget {
@@ -811,6 +878,7 @@ class SliverGridComics extends StatelessWidget {
     required this.comics,
     required this.sourceKey,
     this.onLastItemBuild,
+    this.selection,
   });
 
   final List<BaseComic> comics;
@@ -818,6 +886,11 @@ class SliverGridComics extends StatelessWidget {
   final String sourceKey;
 
   final void Function()? onLastItemBuild;
+
+  /// 多选状态; 为 null 表示这个网格不支持多选(详情页推荐位等场景)
+  ///
+  /// 传入时由所在页面注册 [SliverGridSelectionLogic], 这里只订阅它的变化。
+  final SliverGridSelectionLogic? selection;
 
   @override
   Widget build(BuildContext context) {
@@ -834,10 +907,21 @@ class SliverGridComics extends StatelessWidget {
         } else {
           comics = this.comics;
         }
-        return _SliverGridComics(
-          comics: comics,
-          sourceKey: sourceKey,
-          onLastItemBuild: onLastItemBuild,
+        if (selection == null) {
+          return _SliverGridComics(
+            comics: comics,
+            sourceKey: sourceKey,
+            onLastItemBuild: onLastItemBuild,
+          );
+        }
+        // 订阅选择态: 选中/取消时网格重画(格子有限, 代价可接受)
+        return StateBuilder<SliverGridSelectionLogic>(
+          builder: (logic) => _SliverGridComics(
+            comics: comics,
+            sourceKey: sourceKey,
+            onLastItemBuild: onLastItemBuild,
+            selection: logic,
+          ),
         );
       },
     );
@@ -849,6 +933,7 @@ class _SliverGridComics extends StatelessWidget {
     required this.comics,
     required this.sourceKey,
     this.onLastItemBuild,
+    this.selection,
   });
 
   final List<BaseComic> comics;
@@ -857,15 +942,26 @@ class _SliverGridComics extends StatelessWidget {
 
   final void Function()? onLastItemBuild;
 
+  final SliverGridSelectionLogic? selection;
+
   @override
   Widget build(BuildContext context) {
+    var selection = this.selection;
+    var selecting = selection != null && selection.selecting;
     return SliverGrid(
       delegate: SliverChildBuilderDelegate(
             (context, index) {
           if (index == comics.length - 1) {
             onLastItemBuild?.call();
           }
-          return buildComicTile(context, comics[index], sourceKey);
+          var comic = comics[index];
+          var tile = buildComicTile(context, comic, sourceKey);
+          if (!selecting) {
+            return tile;
+          }
+          return buildSelectableComicTile(
+              context, tile, comic.id, selection!.selectedIds,
+              selection.toggleSelect);
         },
         childCount: comics.length,
       ),
