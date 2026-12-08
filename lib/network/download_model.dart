@@ -120,6 +120,44 @@ abstract class DownloadingItem with _TransferSpeedMixin {
 
   int _retryTimes = 0;
 
+  /// 任务级重试耗尽后被判定为失败: 不再自动重跑, 等用户手动重试。
+  /// 失败标志会随队列落盘, 重启后仍然显示"失败"并跳过, 不会一启动又去撞同一面墙。
+  bool _failed = false;
+  String? _failReason;
+  DateTime? _failedAt;
+
+  bool get isFailed => _failed;
+  String? get failReason => _failReason;
+  DateTime? get failedAt => _failedAt;
+
+  /// 重试耗尽: 标记失败并停掉在飞的图片任务。
+  /// 只影响本任务, 队列调度由 DownloadManager.onTaskFailed 接管。
+  void markFailed(String reason) {
+    _failed = true;
+    _failReason = reason;
+    _failedAt = DateTime.now();
+    _retryTimes = 0;
+    // 让还在跑的循环立刻退出, 不能再调 start() 把自己重启
+    _runtimeKey++;
+    _stopAllTasks();
+    updateInfo?.call();
+  }
+
+  /// 手动重试前清掉失败痕迹。
+  /// 图片地址可能已过期(尤其是隔天重试), 一并丢弃重新取, 否则重试必然再撞 4xx。
+  void clearFailure() {
+    _failed = false;
+    _failReason = null;
+    _failedAt = null;
+    _retryTimes = 0;
+    _imageRetryTimes.clear();
+    _staleLinkRefresh = 0;
+    links = null;
+    linkDone = null;
+    linkTotal = null;
+    updateInfo?.call();
+  }
+
   String? directory;
 
   String get path {
@@ -175,11 +213,14 @@ abstract class DownloadingItem with _TransferSpeedMixin {
   }
 
   /// retry when error
-  Future<void> retry() async {
+  ///
+  /// [error] 是这次失败的原始异常, 重试耗尽时连同它一起交给 DownloadManager:
+  /// 只把这一个任务标记失败并跳过, 不再全局暂停其它源的下载。
+  Future<void> retry([Object? error]) async {
     _retryTimes++;
     if (_retryTimes > 4) {
-      onError?.call();
       _retryTimes = 0;
+      DownloadManager().onTaskFailed(this, error);
     } else {
       /// 每一次任务级重试都给单张图重新计次数, 否则第一轮用光额度后
       /// 后面几轮会立刻放弃, 白白浪费重试机会
@@ -306,6 +347,8 @@ abstract class DownloadingItem with _TransferSpeedMixin {
   }
 
   void _scheduleTasks(int ep, int index) {
+    // 任务已判失败后, 之前排的退避重试回调不能再把图任务建起来
+    if (isFailed) return;
     var urls = links![ep]!;
     // 每个任务能用的并发 = min(设置里的每任务并发, 全局上限 / 活跃任务数)
     var limit = allowedLoadingNumber;
@@ -411,7 +454,9 @@ abstract class DownloadingItem with _TransferSpeedMixin {
           _staleLinkRefresh = 0;
           LogManager.addLog(LogLevel.error, "Download",
               "图片地址重取 3 次后仍被拒, 该漫画可能需要在源站重新登录或有阅读权限限制");
-          onError?.call();
+          DownloadManager().onTaskFailed(
+              this,
+              Exception("图片地址重取 3 次后仍被拒(可能需要在源站重新登录或有阅读权限限制)"));
           return;
         }
         LogManager.addLog(LogLevel.warning, "Download",
@@ -424,7 +469,7 @@ abstract class DownloadingItem with _TransferSpeedMixin {
         start();
         return;
       }
-      retry();
+      retry(e);
     }
   }
 
@@ -503,6 +548,9 @@ abstract class DownloadingItem with _TransferSpeedMixin {
       "index": index,
       "links": convertedData,
       "directory": directory,
+      "failed": _failed,
+      "failReason": _failReason,
+      "failedAt": _failedAt?.millisecondsSinceEpoch,
       "finishedTasks": _downloading.entries
           .where((element) => element.value.isFinished)
           .map((e) => e.key)
@@ -528,6 +576,12 @@ abstract class DownloadingItem with _TransferSpeedMixin {
       });
     }
     directory = map["directory"];
+    _failed = map["failed"] == true;
+    _failReason = map["failReason"] as String?;
+    var failedAt = map["failedAt"];
+    if (failedAt is int) {
+      _failedAt = DateTime.fromMillisecondsSinceEpoch(failedAt);
+    }
     if(map["finishedTasks"] != null) {
       var finishedTasks = List<String>.from(map["finishedTasks"]);
       for (var task in finishedTasks) {

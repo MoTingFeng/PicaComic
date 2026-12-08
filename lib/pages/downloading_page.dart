@@ -28,13 +28,20 @@ class _DownloadingPageState extends State<DownloadingPage> {
   void initState() {
     downloadManager.addListener(onChange);
     comics = List.from(downloadManager.downloading);
+    _lastSignature = _signature();
     super.initState();
   }
 
+  /// 队列里每项的身份 + 是否失败。失败标记一变就得整页重建(换掉按钮/文案),
+  /// 只刷进度是刷不出来的。
+  String _signature() =>
+      downloadManager.downloading.map((e) => "${e.id}:${e.isFailed}").join(",");
+
+  String _lastSignature = "";
+
   void onChange() {
-    if(downloadManager.error) {
-      setState(() {});
-    } else if (downloadManager.downloading.length != comics.length) {
+    if (_signature() != _lastSignature) {
+      _lastSignature = _signature();
       rebuild();
     } else {
       /// 并发下载时每个任务都要刷自己的进度, 不能只刷队首那一个
@@ -92,9 +99,14 @@ class _DownloadingPageState extends State<DownloadingPage> {
             String downloadTaskText = "@length 项下载任务".tlParams(
                 {"length": downloadManager.downloading.length.toString()});
 
-            String displayText = downloadManager.error
-                ? "下载出错".tl
-                : downloadTaskText + downloadStatus;
+            var failedCount =
+                downloadManager.downloading.where((e) => e.isFailed).length;
+            String displayText = downloadTaskText + downloadStatus;
+            if (failedCount > 0) {
+              displayText = downloadTaskText +
+                  " · " +
+                  "@count 项失败".tlParams({"count": failedCount.toString()});
+            }
             return Container(
                 decoration: BoxDecoration(
                   border: Border(
@@ -133,7 +145,7 @@ class _DownloadingPageState extends State<DownloadingPage> {
                         },
                         child: downloadManager.isDownloading
                             ? Text("暂停".tl)
-                            : (downloadManager.error
+                            : (failedCount > 0
                                 ? Text("重试".tl)
                                 : Text("继续".tl)),
                       ),
@@ -263,10 +275,21 @@ class _DownloadingTileState extends State<_DownloadingTile> {
                   const Spacer(),
                   Text(
                     getProgressText(),
-                    style: const TextStyle(fontSize: 12),
+                    style: TextStyle(
+                        fontSize: 12,
+                        color: comic.isFailed
+                            ? Theme.of(context).colorScheme.error
+                            : null),
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
                   ),
                   const SizedBox(height: 4),
-                  LinearProgressIndicator(value: value),
+                  LinearProgressIndicator(
+                    value: value,
+                    color: comic.isFailed
+                        ? Theme.of(context).colorScheme.error
+                        : null,
+                  ),
                   const SizedBox(height: 4),
                 ],
               ),
@@ -282,13 +305,23 @@ class _DownloadingTileState extends State<_DownloadingTile> {
                     onPressed: widget.cancel,
                   ),
                   const Spacer(),
-                  IconButton(
-                    icon: const Icon(Icons.vertical_align_top),
-                    onPressed: () {
-                      DownloadManager().moveToFirst(comic);
-                      widget.onComicPositionChange();
-                    },
-                  ),
+                  if (comic.isFailed)
+                    IconButton(
+                      icon: const Icon(Icons.refresh),
+                      tooltip: "重试".tl,
+                      onPressed: () {
+                        DownloadManager().retryTask(comic);
+                        widget.onComicPositionChange();
+                      },
+                    )
+                  else
+                    IconButton(
+                      icon: const Icon(Icons.vertical_align_top),
+                      onPressed: () {
+                        DownloadManager().moveToFirst(comic);
+                        widget.onComicPositionChange();
+                      },
+                    ),
                   const Spacer(),
                 ],
               ),
@@ -312,6 +345,10 @@ class _DownloadingTileState extends State<_DownloadingTile> {
   }
 
   String getProgressText() {
+    if (comic.isFailed) {
+      var reason = comic.failReason ?? "";
+      return "${"下载失败".tl}${reason.isEmpty ? "" : ": $reason"}";
+    }
     if (pagesCount == null) {
       if (DownloadManager().isActive(comic)) {
         var total = comic.linkTotal;

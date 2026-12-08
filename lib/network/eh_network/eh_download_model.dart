@@ -204,13 +204,14 @@ class EhDownloadingItem extends DownloadingItem{
                 finish();
               }
             },
-            onError!
+            () => DownloadManager().onTaskFailed(
+                this, Exception("EH 归档下载进程报错(详见日志)"))
         );
         _downloader!.start();
       }
       catch(e, s){
         log("$e\n$s", "Download", LogLevel.error);
-        onError?.call();
+        DownloadManager().onTaskFailed(this, e);
         return;
       }
     }
@@ -221,7 +222,7 @@ class EhDownloadingItem extends DownloadingItem{
       notifyDownloadFinished();
     } catch (e, s) {
       log("Download finish error: $e\n$s", "Download", LogLevel.error);
-      onError?.call();
+      DownloadManager().onTaskFailed(this, Exception("下载完成但写入下载记录失败: $e"));
     }
   }
 

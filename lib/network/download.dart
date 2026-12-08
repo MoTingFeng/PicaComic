@@ -468,6 +468,8 @@ class DownloadManager with _DownloadDb implements Listenable {
 
   /// 该任务所在源空闲时才启动它
   void _startIfIdle(DownloadingItem item) {
+    // 失败任务只在用户手动重试或主动「继续」时再跑, 自动调度一律跳过
+    if (item.isFailed) return;
     if (_activeTasks.containsKey(item.sourceKey)) return;
     _startTask(item);
   }
@@ -484,6 +486,7 @@ class DownloadManager with _DownloadDb implements Listenable {
   void _startIdleTasks() {
     var pending = <DownloadingItem>[];
     for (var item in downloading) {
+      if (item.isFailed) continue;
       if (_activeTasks.containsKey(item.sourceKey)) continue;
       _activeTasks[item.sourceKey] = item.id;
       pending.add(item);
@@ -507,6 +510,9 @@ class DownloadManager with _DownloadDb implements Listenable {
     downloading.addFirst(item);
     if (!isActive(item)) {
       //置顶视为继续下载: 暂停状态下也能靠它把本源跑起来
+      if (item.isFailed) {
+        item.clearFailure();
+      }
       isDownloading = true;
       _startIfIdle(item);
     }
@@ -592,18 +598,68 @@ class DownloadManager with _DownloadDb implements Listenable {
     _activeTasks.clear();
   }
 
-  ///出现错误时调用此函数
+  /// 兼容老的回调签名: 失败已经按任务隔离(见 [onTaskFailed]), 不再全局暂停。
+  /// 这个字段还得留着, 因为各源的 DownloadingItem 构造时要传; 真走到这里
+  /// 说明有漏改的调用点, 记一条 warning, 而不是把整个下载停掉。
   void _onError() {
-    pause();
-    _error = true;
-    notifications.sendNotification("下载出错".tl, "点击查看详情".tl);
-    notifyListeners();
+    LogManager.addLog(LogLevel.warning, "Download",
+        "收到未携带任务信息的 onError 回调, 已忽略(失败应按任务隔离处理)");
   }
 
-  ///开始或继续下载
+  /// 任务级重试耗尽: 只处理这一个任务, 不碰其它源在飞的任务。
+  /// 失败任务标记后移到队尾, 同源的下一本立刻顶上 —— 这就是"跳过"。
+  void onTaskFailed(DownloadingItem task, Object? error) {
+    var reason = _failureReason(error);
+    task.markFailed(reason);
+    _releaseTask(task);
+    if (downloading.remove(task)) {
+      downloading.add(task);
+    }
+    LogManager.addLog(LogLevel.error, "Download",
+        "下载失败, 已跳过并排到队尾(重试已用尽): ${task.title}(${task.id}) - $reason");
+    notifyListeners();
+    _saveInfo();
+    _startIdleTasks();
+    if (_activeTasks.isEmpty) {
+      isDownloading = false;
+      notifications.endProgress();
+      notifications.sendNotification("下载失败".tl, "已跳过失败任务, 点击查看".tl);
+    }
+  }
+
+  /// 手动重试一个失败任务: 清掉失败标记后排到最前, 该源空闲就立刻重新跑。
+  void retryTask(DownloadingItem task) {
+    task.clearFailure();
+    _releaseTask(task);
+    if (downloading.remove(task)) {
+      downloading.addFirst(task);
+    }
+    _error = false;
+    isDownloading = true;
+    _startIfIdle(task);
+    notifyListeners();
+    _saveInfo();
+  }
+
+  /// 失败原因压成一行: 落盘和界面都不该出现整段堆栈
+  String _failureReason(Object? error) {
+    var text = error?.toString() ?? "未知错误";
+    text = text.replaceAll(RegExp(r'\s+'), ' ').trim();
+    if (text.isEmpty) {
+      text = "未知错误";
+    }
+    return text.length > 200 ? "${text.substring(0, 200)}…" : text;
+  }
+
+  /// 开始或继续下载(用户主动操作): 之前失败的任务也再给一次机会。
   void start() {
     _error = false;
     isDownloading = true;
+    for (var item in downloading) {
+      if (item.isFailed) {
+        item.clearFailure();
+      }
+    }
     _startIdleTasks();
   }
 

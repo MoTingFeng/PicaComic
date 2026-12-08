@@ -31,6 +31,9 @@ class FavoriteDownloading extends DownloadingItem{
   @override
   void start() async{
     await onStart();
+    // 解析失败时 onStart 已把本任务标记失败(见 DownloadManager.onTaskFailed),
+    // 这里不能再碰未初始化的 downloadLogic
+    if (isFailed) return;
     downloadLogic.start();
   }
 
@@ -82,7 +85,7 @@ class FavoriteDownloading extends DownloadingItem{
     }
     catch(e, s) {
       Log.error("Download", "$e$s");
-      onError?.call();
+      DownloadManager().onTaskFailed(this, e);
       return;
     }
     DownloadManager().replaceTask(this, downloadLogic);
