@@ -59,6 +59,58 @@ class DownloadManager with _DownloadDb implements Listenable {
   ///是否出现了错误
   bool get error => _error;
 
+  /// 存储空间不足导致的暂停。跟普通暂停分开: UI 要提示"存储不足", 而且用户
+  /// 清理完点继续就该直接恢复(任务没被标失败、重试次数也没动)。
+  bool _noSpace = false;
+
+  bool get noSpace => _noSpace;
+
+  /// 剩余空间(MB), -1 表示取不到
+  int _freeSpaceMB = -1;
+  int _freeSpaceAt = 0;
+
+  int get freeSpaceMB => _freeSpaceMB;
+
+  /// 剩余空间低于这个值就不让开始下载(一张漫画就几百 MB, 150MB 只够写一点)
+  static const _noSpaceThresholdMB = 150;
+
+  /// 剩余空间: 用 df -k 读挂载点的可用块数(安卓 toybox 的 df 也支持 -k)。
+  /// 30 秒内复用上次结果 —— 内存采样每 5 秒一次, 不要每次都起进程。
+  int _checkFreeSpaceMB() {
+    var now = DateTime.now().millisecondsSinceEpoch;
+    if (_freeSpaceMB >= 0 && now - _freeSpaceAt < 30000) {
+      return _freeSpaceMB;
+    }
+    _freeSpaceAt = now;
+    try {
+      var dir = path ?? "/";
+      var result = Process.runSync("df", ["-k", dir]);
+      if (result.exitCode == 0) {
+        var lines = (result.stdout as String)
+            .split("\n")
+            .where((e) => e.trim().isNotEmpty)
+            .toList();
+        // 设备名过长时 df 会把表头折成两行, 所以取"字段数够的那个数据行"
+        for (var line in lines.skip(1)) {
+          var fields = line
+              .split(RegExp(r"\s+"))
+              .where((e) => e.isNotEmpty)
+              .toList();
+          if (fields.length < 6) continue;
+          var kb = int.tryParse(fields[3]);
+          if (kb != null) {
+            _freeSpaceMB = kb ~/ 1024;
+            return _freeSpaceMB;
+          }
+        }
+      }
+    } catch (_) {
+      // 取不到就记 -1, 不影响下载
+    }
+    _freeSpaceMB = -1;
+    return _freeSpaceMB;
+  }
+
   ///是否初始化
   bool _runInit = false;
 
@@ -427,7 +479,8 @@ class DownloadManager with _DownloadDb implements Listenable {
               "tasks=$tasks sources=${_activeTasks.length} images=$images "
               "imgMem=${_mbText(imgMem)}MB imgLive=$imgLive imgPend=$imgPending "
               "logs=$logs logMB=${logFileMb.toStringAsFixed(1)} "
-              "jsonKB=${jsonKb.toStringAsFixed(1)} dirFiles=$dirFiles fd=$fds");
+              "jsonKB=${jsonKb.toStringAsFixed(1)} dirFiles=$dirFiles fd=$fds "
+              "freeMB=${_checkFreeSpaceMB()}");
       if (rss > _memoryWarnThresholdBytes) {
         LogManager.addLogThrottled("memory_high", LogLevel.warning, "Memory",
             "内存偏高 rss=${_mbText(rss)}MB maxRss=${_mbText(maxRss)}MB "
@@ -651,9 +704,43 @@ class DownloadManager with _DownloadDb implements Listenable {
     return text.length > 200 ? "${text.substring(0, 200)}…" : text;
   }
 
+  /// 存储写满: 这是唯一需要全局暂停的失败。
+  /// 不消耗重试次数、不标记任务失败, 腾出空间后点「继续/重试」就能接着下。
+  void pauseForNoSpace(DownloadingItem task, Object error) {
+    if (_noSpace) {
+      // 已经在"空间不足"状态: 其余在飞的图会陆续报同样的错, 不要重复刷日志和通知
+      return;
+    }
+    _noSpace = true;
+    // 下次读剩余空间必须重新算, 否则 30 秒缓存会把"刚清完空间"判成还没清
+    _freeSpaceAt = 0;
+    var free = _checkFreeSpaceMB();
+    LogManager.addLog(LogLevel.error, "Download",
+        "存储空间不足, 已暂停全部下载(剩余 $free MB): ${task.title}(${task.id}) - $error");
+    for (var item in downloading) {
+      // 空间不足不是图片本身的问题, 恢复后不要把上次的连续失败次数带进去
+      item.resetImageRetries();
+    }
+    pause();
+    notifications.sendNotification("存储空间不足".tl, "下载已暂停, 清理空间后点继续".tl);
+    notifyListeners();
+  }
+
   /// 开始或继续下载(用户主动操作): 之前失败的任务也再给一次机会。
   void start() {
     _error = false;
+    _noSpace = false;
+    _freeSpaceAt = 0;
+    var free = _checkFreeSpaceMB();
+    if (free >= 0 && free < _noSpaceThresholdMB) {
+      // 空间不够还硬开, 只会把每张图都写成失败, 直接挡住
+      _noSpace = true;
+      isDownloading = false;
+      LogManager.addLog(LogLevel.warning, "Download",
+          "剩余空间只有 $free MB, 已阻止开始下载");
+      notifyListeners();
+      return;
+    }
     isDownloading = true;
     for (var item in downloading) {
       if (item.isFailed) {

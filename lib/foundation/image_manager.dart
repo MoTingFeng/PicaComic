@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
@@ -173,6 +174,13 @@ class ImageManager {
   }) async {
     var sink = file.openWrite();
     var closed = false;
+    Object? sinkError;
+    // IOSink 的写盘错误(典型是磁盘满的 ENOSPC)只从 done 冒出来, 没人接住就会
+    // 落到 zone 变成 Unhandled Exception —— 任务级 catch 拿不到, 下载看起来
+    // 只是"停住"且没有任何错误。这里先接住, 收尾时再抛给上层走暂停/跳过逻辑。
+    unawaited(sink.done.then((_) {}, onError: (Object e) {
+      sinkError ??= e;
+    }));
     try {
       headers = headers ?? {};
       headers["User-Agent"] ??= webUA;
@@ -201,6 +209,9 @@ class ImageManager {
       await sink.flush();
       closed = true;
       await sink.close();
+      if (sinkError != null) {
+        throw sinkError!;
+      }
       return ext;
     } catch (e) {
       if (!closed) {

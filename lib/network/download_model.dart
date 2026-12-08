@@ -14,6 +14,17 @@ import '../base.dart';
 import 'app_dio.dart';
 import 'download.dart';
 
+/// 写盘失败是否是「存储空间不足」。
+/// 安卓/linux 是 errno 28(ENOSPC), Windows 是 112(ERROR_DISK_FULL)。
+/// 这类错误重试多少次都不会成功, 必须停下来让用户清空间, 不能当成普通网络失败。
+bool isNoSpaceError(Object? e) {
+  if (e is FileSystemException) {
+    var code = e.osError?.errorCode;
+    return code == 28 || code == 112;
+  }
+  return false;
+}
+
 abstract class DownloadedItem {
   ///漫画源
   DownloadType get type;
@@ -143,6 +154,10 @@ abstract class DownloadingItem with _TransferSpeedMixin {
     updateInfo?.call();
   }
 
+  /// 停下载(空间不足/暂停)后把每张图的累计失败次数清零:
+  /// 失败次数是"连续失败"计数, 隔了一会儿再继续不该接着上次的额度算。
+  void resetImageRetries() => _imageRetryTimes.clear();
+
   /// 手动重试前清掉失败痕迹。
   /// 图片地址可能已过期(尤其是隔天重试), 一并丢弃重新取, 否则重试必然再撞 4xx。
   void clearFailure() {
@@ -251,6 +266,14 @@ abstract class DownloadingItem with _TransferSpeedMixin {
   /// 单张图最多重试几次, 超过就停下来把错误交给任务级处理
   static const _maxImageRetry = 3;
 
+  /// 哔咔图床(storage-b)在高峰期会成片地把连接掐掉(日志里一次几十条
+  /// "Connection closed before full header"), 按 3 次算经常整章耗尽额度被误判失败;
+  /// 这个域名单独给到 5 次, 其它源维持 3 次不动。
+  static const _maxImageRetryPica = 5;
+
+  int _maxImageRetryFor(String link) =>
+      link.contains("picacomic.com") ? _maxImageRetryPica : _maxImageRetry;
+
   void _addDownloading(String link, int ep, int index) {
     var downloadTo = '';
     var basename = '';
@@ -268,7 +291,7 @@ abstract class DownloadingItem with _TransferSpeedMixin {
         // 流式: 边收边写 .part, 不占缓存、不缓冲整张图
         _downloading[taskKey] = _StreamImageTask(
           (task) => _streamImageToFile(link, downloadTo, basename, task),
-          onFinished: () => _onImageTaskDone(taskKey, ep),
+          onFinished: () => _onImageTaskDone(taskKey, ep, link),
         );
       } else {
         _downloading[taskKey] = _ImageDownloadWrapper(
@@ -276,25 +299,31 @@ abstract class DownloadingItem with _TransferSpeedMixin {
           downloadTo,
           basename,
           onData,
-          () => _onImageTaskDone(taskKey, ep),
+          () => _onImageTaskDone(taskKey, ep, link),
         );
       }
     }
   }
 
   /// 一张图下载结束后的统一处理: 失败按次数退避重试, 4xx 交给任务级重取地址。
-  void _onImageTaskDone(String taskKey, int ep) {
+  void _onImageTaskDone(String taskKey, int ep, String link) {
     updateInfo?.call();
     var task = _downloading[taskKey];
     if (task?.error != null) {
+      /// 存储写满: 原地重试和任务级重试都不会成功, 立刻停下载让用户清空间,
+      /// 不消耗重试次数也不把任务标成失败(腾出空间后点继续就能接着下)
+      if (isNoSpaceError(task!.error)) {
+        DownloadManager().pauseForNoSpace(this, task.error!);
+        return;
+      }
       /// 4xx 说明地址本身不可用(多半是带签名的地址过期了), 原地重试没意义,
       /// 直接停下来交给任务级重取地址
-      if (_isStaleLinkError(task!.error!)) {
+      if (_isStaleLinkError(task.error!)) {
         return;
       }
       var times = (_imageRetryTimes[taskKey] ?? 0) + 1;
       _imageRetryTimes[taskKey] = times;
-      if (times > _maxImageRetry) {
+      if (times > _maxImageRetryFor(link)) {
         /// 放弃原地重试, 等待中的 start() 会拿到这个错误并走任务级重试
         return;
       }
@@ -441,6 +470,11 @@ abstract class DownloadingItem with _TransferSpeedMixin {
         LogManager.addLog(LogLevel.error, "Download",
             "任务配置不完整, 已移除该任务: $title($id) - ${e.message}");
         DownloadManager().cancel(id);
+        return;
+      }
+      if (isNoSpaceError(e)) {
+        // 写盘失败: 单本重试/换源都没用, 全局暂停等用户清空间
+        DownloadManager().pauseForNoSpace(this, e);
         return;
       }
       LogManager.addLog(LogLevel.error, "Download", "$e\n$s");

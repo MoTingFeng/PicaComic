@@ -101,8 +101,14 @@ class _DownloadingPageState extends State<DownloadingPage> {
 
             var failedCount =
                 downloadManager.downloading.where((e) => e.isFailed).length;
+            var free = downloadManager.freeSpaceMB;
             String displayText = downloadTaskText + downloadStatus;
-            if (failedCount > 0) {
+            if (downloadManager.noSpace) {
+              displayText = "存储空间不足".tl +
+                  (free >= 0 ? ", 剩余 ${free}MB" : "") +
+                  " · " +
+                  "下载已暂停".tl;
+            } else if (failedCount > 0) {
               displayText = downloadTaskText +
                   " · " +
                   "@count 项失败".tlParams({"count": failedCount.toString()});
@@ -126,10 +132,15 @@ class _DownloadingPageState extends State<DownloadingPage> {
                             Icons.downloading,
                             color: Colors.blue,
                           )
-                        : const Icon(
-                            Icons.pause_circle_outline_outlined,
-                            color: Colors.red,
-                          ),
+                        : downloadManager.noSpace
+                            ? const Icon(
+                                Icons.sd_storage,
+                                color: Colors.red,
+                              )
+                            : const Icon(
+                                Icons.pause_circle_outline_outlined,
+                                color: Colors.red,
+                              ),
                     const SizedBox(
                       width: 12,
                     ),
@@ -145,7 +156,7 @@ class _DownloadingPageState extends State<DownloadingPage> {
                         },
                         child: downloadManager.isDownloading
                             ? Text("暂停".tl)
-                            : (failedCount > 0
+                            : (failedCount > 0 || downloadManager.noSpace
                                 ? Text("重试".tl)
                                 : Text("继续".tl)),
                       ),
