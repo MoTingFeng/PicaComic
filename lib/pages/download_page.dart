@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:pica_comic/base.dart';
 import 'package:pica_comic/comic_source/comic_source.dart';
 import 'package:pica_comic/foundation/download_enqueue_store.dart';
+import 'package:pica_comic/foundation/download_read_progress.dart';
 import 'package:pica_comic/foundation/history.dart';
 import 'package:pica_comic/foundation/read_positions.dart';
 import 'package:pica_comic/network/app_dio.dart';
@@ -171,6 +172,67 @@ extension ReadComic on DownloadedItem {
   }
 }
 
+/// 已下载页的阅读进度筛选档位
+class _WatchFilter {
+  const _WatchFilter._();
+
+  /// 不按进度筛选
+  static const all = "";
+
+  /// 有阅读记录(任意进度, 即旧的「已看过」)
+  static const watched = "watched";
+
+  /// 已看完(100%)
+  static const finished = "finished";
+
+  /// 看完 80% 以上
+  static const over80 = "80";
+
+  /// 看完 40% 以上
+  static const over40 = "40";
+}
+
+/// 重新统计已下载作品的阅读进度(异步, 不阻塞列表首屏)。
+///
+/// 只统计本地有阅读记录的作品; 结果写入 logic.watchProgress 后,
+/// 若当前有进度筛选则重算列表。
+Future<void> loadWatchProgress(DownloadPageLogic logic) async {
+  final gen = ++logic._watchProgressGen;
+  final result = <String, DownloadProgressResult>{};
+  // 一次取出全部历史, 避免在循环里逐条查库
+  final histories = <String, History>{};
+  for (final h in HistoryManager().getAll()) {
+    histories[h.target] = h;
+  }
+  // 双页模式读到最后时页码会停在末页前 1~2 页, 判断「已看完」时留出容差
+  final twoPage = appdata.settings[9] == "5" || appdata.settings[9] == "6";
+  for (final item in List<DownloadedItem>.from(logic.baseComics)) {
+    final target = downloadHistoryTarget(item);
+    if (target == null) continue;
+    final history = histories[target];
+    if (history == null) continue;
+    try {
+      result[target] = await DownloadReadProgress.compute(
+          item, target, history,
+          twoPageMode: twoPage);
+    } catch (_) {
+      result[target] = DownloadProgressResult.none;
+    }
+  }
+  if (gen != logic._watchProgressGen) return;
+  logic.watchProgress = result;
+  logic.watchProgressLoaded = true;
+  if (logic.watchFilter.isNotEmpty) {
+    logic.filterDirty = true;
+    logic.find();
+  }
+  try {
+    logic.update();
+  } catch (_) {
+    //页面已销毁
+  }
+}
+
 class DownloadPageLogic extends StateController {
   ///是否正在加载
   bool loading = true;
@@ -203,6 +265,20 @@ class DownloadPageLogic extends StateController {
   ///列表内容被整体替换(重新加载/删除条目)后置位, 让下一次 find() 重算而不是走缓存
   bool filterDirty = true;
 
+  /// 阅读进度筛选: _WatchFilter 的取值, 空字符串表示不按进度筛
+  String watchFilter = "";
+  String watchFilter_ = "";
+
+  /// 已下载作品的阅读进度, key 为 downloadHistoryTarget(item);
+  /// 只包含本地有阅读记录的作品
+  Map<String, DownloadProgressResult> watchProgress = {};
+
+  /// 进度统计是否至少完成过一次
+  bool watchProgressLoaded = false;
+
+  /// 进度统计代次: 重新统计时作废旧结果
+  int _watchProgressGen = 0;
+
   void change() {
     loading = !loading;
     try {
@@ -215,15 +291,17 @@ class DownloadPageLogic extends StateController {
   void find() {
     if (!filterDirty &&
         keyword == keyword_ &&
-        sourceFilter == sourceFilter_) {
+        sourceFilter == sourceFilter_ &&
+        watchFilter == watchFilter_) {
       return;
     }
     filterDirty = false;
     keyword_ = keyword;
     sourceFilter_ = sourceFilter;
+    watchFilter_ = watchFilter;
     comics.clear();
-    // 源筛选与关键字搜索叠加生效: 选中某个源后, 列表只留该源的条目,
-    // 全选/全选已看过/删除/导出都基于 comics, 因此自然只作用于当前源
+    // 源、关键字、阅读进度三种筛选叠加生效; 全选/删除/导出都基于 comics,
+    // 因此只作用于当前筛选后的条目
     for (var element in baseComics) {
       if (sourceFilter.isNotEmpty && _sourceKeyOf(element) != sourceFilter) {
         continue;
@@ -233,9 +311,32 @@ class DownloadPageLogic extends StateController {
           !element.subTitle.toLowerCase().contains(keyword)) {
         continue;
       }
+      if (!_matchWatchFilter(element)) {
+        continue;
+      }
       comics.add(element);
     }
     resetSelected(comics.length);
+  }
+
+  /// 阅读进度筛选: 看过(有阅读记录) / 已看完(100%) / ≥80% / ≥40%
+  bool _matchWatchFilter(DownloadedItem item) {
+    if (watchFilter.isEmpty) return true;
+    var target = downloadHistoryTarget(item);
+    if (target == null) return false;
+    final progress = watchProgress[target];
+    if (progress == null) return false;
+    if (watchFilter == _WatchFilter.watched) return true;
+    switch (watchFilter) {
+      case _WatchFilter.finished:
+        return progress.finished;
+      case _WatchFilter.over80:
+        return progress.progress >= 0.8 - 1e-6;
+      case _WatchFilter.over40:
+        return progress.progress >= 0.4 - 1e-6;
+      default:
+        return true;
+    }
   }
 
   @override
@@ -269,6 +370,7 @@ class DownloadPage extends StatelessWidget {
             ]).then((v) {
               logic.resetSelected(logic.comics.length);
               logic.change();
+              loadWatchProgress(logic);
             });
             return const Scaffold(
               body: Center(
@@ -291,8 +393,8 @@ class DownloadPage extends StatelessWidget {
 
   List<Widget> buildComics(BuildContext context, DownloadPageLogic logic) {
     logic.find();
-    // comics 已经是「当前源筛选 + 关键字」过滤后的结果, 直接整块铺网格;
-    // 全选/全选已看过/删除/导出都基于 comics, 天然只作用于当前选中的源
+    // comics 已经是「源 + 关键字 + 阅读进度」过滤后的结果, 直接整块铺网格;
+    // 全选/删除/导出都基于 comics, 因此只作用于当前筛选后的条目
     return [buildGrid(context, logic, 0, logic.comics.length)];
   }
 
@@ -373,6 +475,81 @@ class DownloadPage extends StatelessWidget {
               ? Icons.filter_alt_outlined
               : Icons.filter_alt,
           color: logic.sourceFilter.isEmpty
+              ? null
+              : Theme.of(context).colorScheme.primary,
+        ),
+      ),
+    );
+  }
+
+  /// 阅读进度筛选下拉: 全部 / 看过(任意进度) / 已看完(100%) / 看完 ≥80% / 看完 ≥40%
+  Widget _buildWatchFilter(BuildContext context, DownloadPageLogic logic) {
+    if (logic.baseComics.isEmpty) {
+      return const SizedBox.shrink();
+    }
+    Widget entry(String key, String title) {
+      var current = key == logic.watchFilter;
+      return Row(
+        children: [
+          SizedBox(
+            width: 24,
+            child: current ? const Icon(Icons.check, size: 18) : null,
+          ),
+          Expanded(child: Text(title, overflow: TextOverflow.ellipsis)),
+        ],
+      );
+    }
+
+    return PopupMenuButton<String>(
+      tooltip: "筛选阅读进度".tl,
+      position: PopupMenuPosition.under,
+      onSelected: (key) async {
+        if (key != _WatchFilter.all && !logic.watchProgressLoaded) {
+          showToast(message: "正在统计阅读进度".tl);
+        }
+        // 每次都重算一遍读取位置(页数有缓存, 很快):
+        // 从阅读器返回后进度已经变了, 不能拿旧数据筛
+        if (key != _WatchFilter.all) {
+          await loadWatchProgress(logic);
+        }
+        logic.watchFilter = key;
+        logic.filterDirty = true;
+        logic.find();
+        try {
+          logic.update();
+        } catch (_) {
+          //页面已销毁
+        }
+      },
+      itemBuilder: (context) => [
+        PopupMenuItem(
+          value: _WatchFilter.all,
+          child: entry(_WatchFilter.all, "全部".tl),
+        ),
+        PopupMenuItem(
+          value: _WatchFilter.watched,
+          child: entry(_WatchFilter.watched, "看过(任意进度)".tl),
+        ),
+        PopupMenuItem(
+          value: _WatchFilter.finished,
+          child: entry(_WatchFilter.finished, "已看完(100%)".tl),
+        ),
+        PopupMenuItem(
+          value: _WatchFilter.over80,
+          child: entry(_WatchFilter.over80, "看完 ≥80%".tl),
+        ),
+        PopupMenuItem(
+          value: _WatchFilter.over40,
+          child: entry(_WatchFilter.over40, "看完 ≥40%".tl),
+        ),
+      ],
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Icon(
+          logic.watchFilter.isEmpty
+              ? Icons.auto_stories_outlined
+              : Icons.auto_stories,
+          color: logic.watchFilter.isEmpty
               ? null
               : Theme.of(context).colorScheme.primary,
         ),
@@ -838,6 +1015,8 @@ class DownloadPage extends StatelessWidget {
       if (!logic.selecting && !logic.searchMode)
         _buildSourceFilter(context, logic),
       if (!logic.selecting && !logic.searchMode)
+        _buildWatchFilter(context, logic),
+      if (!logic.selecting && !logic.searchMode)
         Tooltip(
           message: "排序".tl,
           child: IconButton(
@@ -949,24 +1128,6 @@ class DownloadPage extends StatelessWidget {
                           logic.selected[i] = true;
                         }
                         logic.selectedNum = logic.comics.length;
-                        logic.update();
-                      },
-                    ),
-                    PopupMenuItem(
-                      child: Text("全选已看过".tl),
-                      onTap: () {
-                        // 判据与封面上的阅读位置角标一致: 本地历史记录里
-                        // 有该条目(键由 _historyTargetOf 还原)即视为看过
-                        logic.selected = logic.comics.map((comic) {
-                          var target = _historyTargetOf(comic);
-                          return target != null &&
-                              HistoryManager().findSync(target) != null;
-                        }).toList();
-                        logic.selectedNum =
-                            logic.selected.where((e) => e).length;
-                        if (logic.selectedNum == 0) {
-                          showToast(message: "没有已看过的漫画".tl);
-                        }
                         logic.update();
                       },
                     ),
