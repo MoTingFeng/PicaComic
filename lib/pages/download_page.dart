@@ -172,26 +172,6 @@ extension ReadComic on DownloadedItem {
   }
 }
 
-/// 已下载页的阅读进度筛选档位
-class _WatchFilter {
-  const _WatchFilter._();
-
-  /// 不按进度筛选
-  static const all = "";
-
-  /// 有阅读记录(任意进度, 即旧的「已看过」)
-  static const watched = "watched";
-
-  /// 已看完(100%)
-  static const finished = "finished";
-
-  /// 看完 80% 以上
-  static const over80 = "80";
-
-  /// 看完 40% 以上
-  static const over40 = "40";
-}
-
 /// 重新统计已下载作品的阅读进度(异步, 不阻塞列表首屏)。
 ///
 /// 只统计本地有阅读记录的作品; 结果写入 logic.watchProgress 后,
@@ -265,7 +245,7 @@ class DownloadPageLogic extends StateController {
   ///列表内容被整体替换(重新加载/删除条目)后置位, 让下一次 find() 重算而不是走缓存
   bool filterDirty = true;
 
-  /// 阅读进度筛选: _WatchFilter 的取值, 空字符串表示不按进度筛
+  /// 阅读进度筛选: ReadingProgressFilter 的取值, 空字符串表示不按进度筛
   String watchFilter = "";
   String watchFilter_ = "";
 
@@ -324,19 +304,7 @@ class DownloadPageLogic extends StateController {
     if (watchFilter.isEmpty) return true;
     var target = downloadHistoryTarget(item);
     if (target == null) return false;
-    final progress = watchProgress[target];
-    if (progress == null) return false;
-    if (watchFilter == _WatchFilter.watched) return true;
-    switch (watchFilter) {
-      case _WatchFilter.finished:
-        return progress.finished;
-      case _WatchFilter.over80:
-        return progress.progress >= 0.8 - 1e-6;
-      case _WatchFilter.over40:
-        return progress.progress >= 0.4 - 1e-6;
-      default:
-        return true;
-    }
+    return ReadingProgressFilter.matches(watchFilter, watchProgress[target]);
   }
 
   @override
@@ -504,12 +472,12 @@ class DownloadPage extends StatelessWidget {
       tooltip: "筛选阅读进度".tl,
       position: PopupMenuPosition.under,
       onSelected: (key) async {
-        if (key != _WatchFilter.all && !logic.watchProgressLoaded) {
+        if (key != ReadingProgressFilter.all && !logic.watchProgressLoaded) {
           showToast(message: "正在统计阅读进度".tl);
         }
         // 每次都重算一遍读取位置(页数有缓存, 很快):
         // 从阅读器返回后进度已经变了, 不能拿旧数据筛
-        if (key != _WatchFilter.all) {
+        if (key != ReadingProgressFilter.all) {
           await loadWatchProgress(logic);
         }
         logic.watchFilter = key;
@@ -523,24 +491,24 @@ class DownloadPage extends StatelessWidget {
       },
       itemBuilder: (context) => [
         PopupMenuItem(
-          value: _WatchFilter.all,
-          child: entry(_WatchFilter.all, "全部".tl),
+          value: ReadingProgressFilter.all,
+          child: entry(ReadingProgressFilter.all, "全部".tl),
         ),
         PopupMenuItem(
-          value: _WatchFilter.watched,
-          child: entry(_WatchFilter.watched, "看过(任意进度)".tl),
+          value: ReadingProgressFilter.watched,
+          child: entry(ReadingProgressFilter.watched, "看过(任意进度)".tl),
         ),
         PopupMenuItem(
-          value: _WatchFilter.finished,
-          child: entry(_WatchFilter.finished, "已看完(100%)".tl),
+          value: ReadingProgressFilter.finished,
+          child: entry(ReadingProgressFilter.finished, "已看完(100%)".tl),
         ),
         PopupMenuItem(
-          value: _WatchFilter.over80,
-          child: entry(_WatchFilter.over80, "看完 ≥80%".tl),
+          value: ReadingProgressFilter.over80,
+          child: entry(ReadingProgressFilter.over80, "看完 ≥80%".tl),
         ),
         PopupMenuItem(
-          value: _WatchFilter.over40,
-          child: entry(_WatchFilter.over40, "看完 ≥40%".tl),
+          value: ReadingProgressFilter.over40,
+          child: entry(ReadingProgressFilter.over40, "看完 ≥40%".tl),
         ),
       ],
       child: Padding(

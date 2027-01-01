@@ -19,6 +19,43 @@ class DownloadProgressResult {
   static const none = DownloadProgressResult(0);
 }
 
+/// 已下载页的阅读进度筛选档位与匹配规则
+class ReadingProgressFilter {
+  const ReadingProgressFilter._();
+
+  /// 不按进度筛选
+  static const all = "";
+
+  /// 有阅读记录(任意进度, 即旧的「已看过」)
+  static const watched = "watched";
+
+  /// 已看完(100%)
+  static const finished = "finished";
+
+  /// 看完 80% 以上
+  static const over80 = "80";
+
+  /// 看完 40% 以上
+  static const over40 = "40";
+
+  /// [progress] 为 null 表示本地没有该作品的阅读记录
+  static bool matches(String filter, DownloadProgressResult? progress) {
+    if (filter.isEmpty) return true;
+    if (progress == null) return false;
+    if (filter == watched) return true;
+    switch (filter) {
+      case finished:
+        return progress.finished;
+      case over80:
+        return progress.progress >= 0.8 - 1e-6;
+      case over40:
+        return progress.progress >= 0.4 - 1e-6;
+      default:
+        return true;
+    }
+  }
+}
+
 /// 已下载漫画的阅读进度计算。
 ///
 /// 口径: 只统计已下载的章节, 按页数加权 —— 各话「读到的页码」之和 ÷ 各话页数之和。
@@ -85,11 +122,9 @@ class DownloadReadProgress {
     if (!hasEps(item)) {
       final total = await _comicPages(item.id);
       if (total <= 0) return DownloadProgressResult.none;
+      // 老数据没有逐话页码: 无章节作品的历史里 page 就是读到第几页, page=0 表示第 1 页
       var page = positions[1];
-      if (page == null) {
-        // 老数据没有逐话页码: 无章节作品的历史里 page 就是读到第几页, page=0 表示第 1 页
-        page = history.ep == 1 && history.page > 0 ? history.page : 1;
-      }
+      page ??= history.ep == 1 && history.page > 0 ? history.page : 1;
       final progress = (page / total).clamp(0.0, 1.0).toDouble();
       return DownloadProgressResult(progress,
           finished: page >= total - tolerance);
