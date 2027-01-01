@@ -274,19 +274,21 @@ class ComicReadingPage extends StatelessWidget {
     );
   }
 
-  /// 看完已下载的漫画退出时, 让用户选「待删除」还是「下次继续看」
+  /// 退出已下载的漫画时, 让用户选「待删除」还是「下次继续看」。
+  ///
+  /// 不要求翻到最后一页: 中途退出也可以标记待删除或留着下次看。
   Future<bool> _handleExit(ComicReadingPageLogic logic) async {
     var downloadId = readingData.downloadId;
     // 只有已下载的漫画才提示, 在线看的不打扰
     if (!DownloadManager().isExists(downloadId)) return true;
-    if (!_isFinishedReading(logic)) return true;
+    var finished = _isFinishedReading(logic);
     // 退出前先把阅读位置落盘
     if (history != null) _updateHistory(logic, false);
     var mark = DownloadMarkStore.instance;
     var choice = await showDialog<String>(
       context: App.globalContext!,
       builder: (dialogContext) => AlertDialog(
-        title: Text("看完了".tl),
+        title: Text(finished ? "看完了".tl : "已下载的漫画".tl),
         content: Text(
           "「${readingData.title.replaceAll("\n", "")}」已下载。要标记待删除, 还是留着下次继续看?"
               .tl,
