@@ -123,21 +123,19 @@ abstract class ComicTile extends StatelessWidget {
                         title: Text("多选".tl),
                         onTap: () {
                           context.pop();
-                          // 普通列表页(ComicsPage)走 ComicsPageLogic;
-                          // 混合多段页(如「禁漫主页」)的网格只有 SliverGridSelectionLogic
-                          var logic =
-                              StateController.findOrNull<ComicsPageLogic>();
-                          if (logic != null) {
+                          // 取最近注册的选择态: 普通列表页是 ComicsPageLogic,
+                          // 混合页/弹窗里是 SliverGridSelectionLogic。
+                          // 弹窗打开时不能误选到它后面的底层列表页。
+                          var ctrl = StateController.findLatestWhere((c) =>
+                              c is ComicsPageLogic ||
+                              c is SliverGridSelectionLogic);
+                          if (ctrl is ComicsPageLogic) {
                             // 长按的那一项直接选中, 不用用户再点一次
-                            logic.enterSelectionMode(comicID);
-                            return;
-                          }
-                          var grid = StateController
-                              .findOrNull<SliverGridSelectionLogic>();
-                          if (grid == null) {
-                            showToast(message: "当前页面不支持多选".tl);
+                            ctrl.enterSelectionMode(comicID);
+                          } else if (ctrl is SliverGridSelectionLogic) {
+                            ctrl.enterSelectionMode(comicID);
                           } else {
-                            grid.enterSelectionMode(comicID);
+                            showToast(message: "当前页面不支持多选".tl);
                           }
                         },
                       ),

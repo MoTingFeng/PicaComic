@@ -1,5 +1,6 @@
 import 'package:pica_comic/components/components.dart';
 import 'package:pica_comic/foundation/pair.dart';
+import 'package:pica_comic/foundation/state_controller.dart';
 
 /// 回归测试: 混合多段页(如「禁漫主页」)的多选状态机。
 ///
@@ -54,6 +55,17 @@ void main() {
   logic.clearSelection();
   _check(logic.selecting && logic.selectedIds.isEmpty,
       '取消全选: 保持多选模式、清空选择');
+
+  // 8) 最近注册优先: 弹窗里的选择态要压过它后面的底层列表页
+  var older = SliverGridSelectionLogic();
+  StateController.put(older);
+  var newer = SliverGridSelectionLogic();
+  StateController.put(newer);
+  var latest = StateController.findLatestWhere(
+      (c) => c is SliverGridSelectionLogic);
+  _check(identical(latest, newer), '弹窗选择态: 最近注册的优先');
+  older.dispose();
+  newer.dispose();
 
   print(_failed == 0 ? '全部通过' : '失败 $_failed 项');
   if (_failed != 0) {

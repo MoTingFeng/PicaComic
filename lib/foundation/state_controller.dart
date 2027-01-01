@@ -57,6 +57,18 @@ abstract class StateController {
     }
   }
 
+  /// 返回最近注册的满足 [test] 的控制器。
+  /// 同一操作有多种控制器实现时(如列表页与弹窗各自的选择态), 用最后注册的那个。
+  static StateController? findLatestWhere(
+      bool Function(StateController controller) test) {
+    for (int i = _controllers.length - 1; i >= 0; i--) {
+      if (test(_controllers[i].controller)) {
+        return _controllers[i].controller;
+      }
+    }
+    return null;
+  }
+
   static void remove<T>([Object? tag, bool check = false]) {
     for (int i = _controllers.length - 1; i >= 0; i--) {
       var element = _controllers[i];

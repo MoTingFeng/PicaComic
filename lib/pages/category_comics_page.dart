@@ -331,43 +331,92 @@ class _CategoryComicsPageState extends State<CategoryComicsPage> {
     showModalBottomSheet(
       context: context,
       isScrollControlled: true,
-      builder: (sheetContext) => DraggableScrollableSheet(
-        expand: false,
-        initialChildSize: 0.6,
-        maxChildSize: 0.92,
-        builder: (context, controller) => Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 14, 16, 4),
-              child: Text(
-                "上次之后新增的 ${items.length} 部".tl,
-                style: const TextStyle(
-                    fontSize: 16, fontWeight: FontWeight.w600),
-              ),
-            ),
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-              child: Text(
-                restPages > 0
-                    ? "还有 $restPages 页没拉, 想看更多就继续往下翻".tl
-                    : "点封面可以看详情".tl,
-                style: TextStyle(
-                    fontSize: 12, color: theme.colorScheme.outline),
-              ),
-            ),
-            const Divider(height: 1),
-            Expanded(
-              child: GridView.builder(
-                controller: controller,
-                padding: const EdgeInsets.all(8),
-                gridDelegate: SliverGridDelegateWithComics(),
-                itemCount: items.length,
-                itemBuilder: (context, i) =>
-                    buildComicTile(context, items[i], _anchorSourceKey),
-              ),
-            ),
-          ],
+      builder: (sheetContext) => StateBuilder<SliverGridSelectionLogic>(
+        init: SliverGridSelectionLogic(),
+        builder: (selection) => DraggableScrollableSheet(
+          expand: false,
+          initialChildSize: 0.6,
+          maxChildSize: 0.92,
+          builder: (context, controller) {
+            var allSelected = items.isNotEmpty &&
+                selection.selectedIds.length >= items.length;
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 14, 16, 4),
+                  child: Text(
+                    "上次之后新增的 ${items.length} 部".tl,
+                    style: const TextStyle(
+                        fontSize: 16, fontWeight: FontWeight.w600),
+                  ),
+                ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+                  child: Text(
+                    restPages > 0
+                        ? "还有 $restPages 页没拉, 想看更多就继续往下翻".tl
+                        : "点封面可以看详情, 长按可多选".tl,
+                    style: TextStyle(
+                        fontSize: 12, color: theme.colorScheme.outline),
+                  ),
+                ),
+                const Divider(height: 1),
+                if (selection.selecting)
+                  buildComicsSelectionBar(
+                    context,
+                    selectedCount: selection.selectedIds.length,
+                    allSelected: allSelected,
+                    onToggleAll: () {
+                      if (allSelected) {
+                        selection.clearSelection();
+                      } else {
+                        selection.selectAll(items.map((e) => e.id));
+                      }
+                    },
+                    onCancel: selection.exitSelectionMode,
+                    onDownload: () {
+                      var requests =
+                          <({String key, String target, String title})>[];
+                      for (var item in items) {
+                        if (selection.selectedIds.contains(item.id)) {
+                          requests.add((
+                            key: _anchorSourceKey,
+                            target: item.id,
+                            title: item.title
+                          ));
+                        }
+                      }
+                      if (requests.isEmpty) {
+                        showToast(message: "请先选择漫画".tl);
+                        return;
+                      }
+                      downloadComicsDirectly(requests,
+                          onConfirmed: selection.exitSelectionMode);
+                    },
+                  ),
+                Expanded(
+                  child: GridView.builder(
+                    controller: controller,
+                    padding: const EdgeInsets.all(8),
+                    gridDelegate: SliverGridDelegateWithComics(),
+                    itemCount: items.length,
+                    itemBuilder: (context, i) {
+                      var tile =
+                          buildComicTile(context, items[i], _anchorSourceKey);
+                      if (!selection.selecting) return tile;
+                      return buildSelectableComicTile(
+                          context,
+                          tile,
+                          items[i].id,
+                          selection.selectedIds,
+                          selection.toggleSelect);
+                    },
+                  ),
+                ),
+              ],
+            );
+          },
         ),
       ),
     );
