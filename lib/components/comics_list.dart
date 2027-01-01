@@ -1,6 +1,6 @@
 part of 'components.dart';
 
-class ComicsPageLogic<T> extends StateController {
+class ComicsPageLogic<T extends BaseComic> extends StateController {
   bool loading = true;
 
   ///用于正常模式下的漫画数据储存
@@ -26,13 +26,18 @@ class ComicsPageLogic<T> extends StateController {
   /// 是否处于多选模式
   bool selecting = false;
 
-  /// 多选模式下已选中的漫画 id
+  /// 多选模式下已选中的漫画 id(可跨页积累)
   final Set<String> selectedIds = {};
+
+  /// 已选漫画的详情: 翻到其它页后当前页已经没有它,
+  /// 待下载列表和批量下载仍需要标题等信息
+  final Map<String, T> selectedComics = {};
 
   /// 进入多选模式; 传入 id 时把当前长按的那一项直接选中
   void enterSelectionMode([String? id]) {
     selecting = true;
     selectedIds.clear();
+    selectedComics.clear();
     if (id != null) {
       selectedIds.add(id);
     }
@@ -42,25 +47,99 @@ class ComicsPageLogic<T> extends StateController {
   void exitSelectionMode() {
     selecting = false;
     selectedIds.clear();
+    selectedComics.clear();
     update();
   }
 
   void toggleSelect(String id) {
-    if (!selectedIds.remove(id)) {
+    if (selectedIds.remove(id)) {
+      selectedComics.remove(id);
+    } else {
       selectedIds.add(id);
     }
     update();
+  }
+
+  /// 点击当前页的一张卡片: 选中时顺带落下详情, 取消时一并清掉
+  void toggleSelectComic(T comic) {
+    if (selectedIds.remove(comic.id)) {
+      selectedComics.remove(comic.id);
+    } else {
+      selectedIds.add(comic.id);
+      selectedComics[comic.id] = comic;
+    }
+    update();
+  }
+
+  /// 补全当前页里已选条目的详情(长按多选时只传了 id, 由第一次重建补上)
+  void rememberSelected(T comic) {
+    if (selectedIds.contains(comic.id)) {
+      selectedComics.putIfAbsent(comic.id, () => comic);
+    }
+  }
+
+  /// 把当前页的漫画加入已选, 不清掉其它页已选的
+  void selectPage(Iterable<T> comics) {
+    for (final comic in comics) {
+      selectedIds.add(comic.id);
+      selectedComics[comic.id] = comic;
+    }
+    update();
+  }
+
+  /// 只取消当前页已选的漫画, 其它页已选的保留
+  void unselectPage(Iterable<T> comics) {
+    for (final comic in comics) {
+      selectedIds.remove(comic.id);
+      selectedComics.remove(comic.id);
+    }
+    update();
+  }
+
+  /// 从待下载列表里移除一条
+  void removeSelection(String id) {
+    selectedIds.remove(id);
+    selectedComics.remove(id);
+    update();
+  }
+
+  T? _findLoadedComic(String id) {
+    if (dividedComics != null) {
+      for (final list in dividedComics!.values) {
+        for (final comic in list) {
+          if (comic.id == id) return comic;
+        }
+      }
+    }
+    if (comics != null) {
+      for (final comic in comics!) {
+        if (comic.id == id) return comic;
+      }
+    }
+    return null;
+  }
+
+  /// 当前跨页已选的漫画(按选中顺序), 详情缺失时扫已加载过的页补
+  List<T> get selectedComicList {
+    final result = <T>[];
+    for (final id in selectedIds) {
+      final comic = selectedComics[id] ?? _findLoadedComic(id);
+      if (comic != null) result.add(comic);
+    }
+    return result;
   }
 
   void selectAll(Iterable<String> ids) {
     selectedIds
       ..clear()
       ..addAll(ids);
+    selectedComics.removeWhere((key, _) => !selectedIds.contains(key));
     update();
   }
 
   void clearSelection() {
     selectedIds.clear();
+    selectedComics.clear();
     update();
   }
 
@@ -201,6 +280,9 @@ class ComicsPageLogic<T> extends StateController {
     loading = true;
     comics = null;
     message = null;
+    selecting = false;
+    selectedIds.clear();
+    selectedComics.clear();
     update();
   }
 }
@@ -692,46 +774,157 @@ abstract class ComicsPage<T extends BaseComic> extends StatelessWidget {
     var tile = buildComicTile(context, item, sourceKey,
         addonMenuOptions: addonMenuOptions);
     var logic = StateController.findOrNull<ComicsPageLogic<T>>(tag: tag);
-    if (logic == null || !logic.selecting) {
+    if (logic == null) {
       return tile;
     }
-    return buildSelectableComicTile(
-        context, tile, item.id, logic.selectedIds, logic.toggleSelect);
+    // 长按进入多选时只有 id, 借当前页重建把已选条目的详情补进选择态
+    logic.rememberSelected(item);
+    if (!logic.selecting) {
+      return tile;
+    }
+    return buildSelectableComicTile(context, tile, item.id,
+        logic.selectedIds, (_) => logic.toggleSelectComic(item));
   }
 
   /// 多选模式下的顶部操作栏
+  ///
+  /// 选区跨页保留: 全选/取消只作用于当前页, 已选数量与下载作用于所有页
   Widget buildSelectionBar(
       BuildContext context, ComicsPageLogic logic, List<T> comics) {
-    var allSelected =
-        comics.isNotEmpty && logic.selectedIds.length >= comics.length;
+    var allSelected = comics.isNotEmpty &&
+        comics.every((comic) => logic.selectedIds.contains(comic.id));
     return buildComicsSelectionBar(
       context,
       selectedCount: logic.selectedIds.length,
       allSelected: allSelected,
+      allSelectedText: "取消本页",
       onToggleAll: () {
         if (allSelected) {
-          logic.clearSelection();
+          logic.unselectPage(comics);
         } else {
-          logic.selectAll(comics.map((e) => e.id));
+          logic.selectPage(comics);
         }
       },
       onCancel: logic.exitSelectionMode,
-      onDownload: () {
-        var requests = <({String key, String target, String title})>[];
-        for (var comic in comics) {
-          if (logic.selectedIds.contains(comic.id)) {
-            requests
-                .add((key: sourceKey, target: comic.id, title: comic.title));
-          }
-        }
-        if (requests.isEmpty) {
-          showToast(message: "请先选择漫画".tl);
-          return;
-        }
-        // 确认下载后由回调退出多选(清空选择并收起横幅);
-        // 在确认框点取消则保留选择, 可继续调整
-        downloadComicsDirectly(requests, onConfirmed: logic.exitSelectionMode);
-      },
+      onDownload: () => downloadSelected(logic),
+      onViewSelected: () => showPendingDownloadList(logic),
+    );
+  }
+
+  /// 批量下载已选的全部漫画(含之前页面选中的)
+  void downloadSelected(ComicsPageLogic logic) {
+    var requests = <({String key, String target, String title})>[];
+    for (var comic in logic.selectedComicList) {
+      requests.add((key: sourceKey, target: comic.id, title: comic.title));
+    }
+    if (requests.isEmpty) {
+      showToast(message: "请先选择漫画".tl);
+      return;
+    }
+    // 确认下载后由回调退出多选(清空选择并收起横幅);
+    // 在确认框点取消则保留选择, 可继续调整
+    downloadComicsDirectly(requests, onConfirmed: logic.exitSelectionMode);
+  }
+
+  /// 待下载列表: 查看跨页选中的漫画, 可逐条移除/清空/直接下载
+  void showPendingDownloadList(ComicsPageLogic logic) {
+    showModalBottomSheet(
+      context: App.globalContext!,
+      isScrollControlled: true,
+      builder: (sheetContext) => StatefulBuilder(
+        builder: (context, setSheetState) {
+          var selected = logic.selectedComicList;
+          return SafeArea(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 14, 16, 4),
+                  child: Text(
+                    "待下载列表 (@a)".tlParams({"a": "${selected.length}"}),
+                    style: const TextStyle(
+                        fontSize: 16, fontWeight: FontWeight.w600),
+                  ),
+                ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+                  child: Text(
+                    "跨页选中的漫画都在这里, 可以逐条移除".tl,
+                    style: TextStyle(
+                        fontSize: 12,
+                        color: Theme.of(context).colorScheme.outline),
+                  ),
+                ),
+                const Divider(height: 1),
+                if (selected.isEmpty)
+                  Padding(
+                    padding: const EdgeInsets.all(24),
+                    child: Center(child: Text("还没有选择漫画".tl)),
+                  )
+                else
+                  ConstrainedBox(
+                    constraints: BoxConstraints(
+                        maxHeight:
+                            MediaQuery.of(context).size.height * 0.45),
+                    child: ListView.builder(
+                      shrinkWrap: true,
+                      itemCount: selected.length,
+                      itemBuilder: (context, i) {
+                        var comic = selected[i];
+                        return ListTile(
+                          leading: const Icon(Icons.book_outlined),
+                          title: Text(comic.title.replaceAll("\n", ""),
+                              maxLines: 2, overflow: TextOverflow.ellipsis),
+                          subtitle: comic.subTitle.isEmpty
+                              ? null
+                              : Text(comic.subTitle,
+                                  maxLines: 1, overflow: TextOverflow.ellipsis),
+                          trailing: IconButton(
+                            icon: const Icon(Icons.close),
+                            tooltip: "移除".tl,
+                            onPressed: () {
+                              logic.removeSelection(comic.id);
+                              setSheetState(() {});
+                            },
+                          ),
+                        );
+                      },
+                    ),
+                  ),
+                const Divider(height: 1),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(12, 4, 12, 12),
+                  child: Row(
+                    children: [
+                      TextButton(
+                        onPressed: selected.isEmpty
+                            ? null
+                            : () {
+                                logic.clearSelection();
+                                setSheetState(() {});
+                              },
+                        child: Text("清空".tl),
+                      ),
+                      const Spacer(),
+                      FilledButton(
+                        onPressed: selected.isEmpty
+                            ? null
+                            : () {
+                                Navigator.of(sheetContext).pop();
+                                downloadSelected(logic);
+                              },
+                        child: Text("下载所选 (@a)"
+                            .tlParams({"a": "${selected.length}"})),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          );
+        },
+      ),
     );
   }
 
@@ -841,18 +1034,35 @@ Widget buildComicsSelectionBar(
   required void Function() onToggleAll,
   required void Function() onDownload,
   required void Function() onCancel,
+  VoidCallback? onViewSelected,
+  String? allSelectedText,
 }) {
+  Widget count;
+  if (onViewSelected != null) {
+    count = TextButton(
+      onPressed: onViewSelected,
+      style: TextButton.styleFrom(
+        padding: EdgeInsets.zero,
+        minimumSize: const Size(0, 32),
+        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+      ),
+      child: Text("待下载 @a".tlParams({"a": "$selectedCount"})),
+    );
+  } else {
+    count = Text("@a 已选".tlParams({"a": "$selectedCount"}));
+  }
   return Material(
     color: Theme.of(context).colorScheme.secondaryContainer,
     child: Padding(
       padding: const EdgeInsets.fromLTRB(12, 4, 12, 4),
       child: Row(
         children: [
-          Text("@a 已选".tlParams({"a": "$selectedCount"})),
+          count,
           const Spacer(),
           TextButton(
             onPressed: onToggleAll,
-            child: Text(allSelected ? "取消全选".tl : "全选本页".tl),
+            child: Text(
+                allSelected ? (allSelectedText ?? "取消全选").tl : "全选本页".tl),
           ),
           const SizedBox(width: 4),
           FilledButton(
