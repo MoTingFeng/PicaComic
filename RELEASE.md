@@ -2,6 +2,13 @@
 
 本文件是发版时的唯一依据。**每次发版都必须先看这里**。
 
+## 发版前确认（硬性闸门）
+
+- **每次发版构建之前都必须先向用户确认**：说明本次要发哪个版本、包含哪些改动，等用户明确同意后再继续。
+- **未确认前不许**：改 `pubspec.yaml` 的版本号、push `master`（push 到 master 且改动 `lib/**`、`android/**`、`pubspec.yaml`、`pubspec.lock` 或 `.github/workflows/android.yml` 会自动触发构建并发 Release）、执行 `gh workflow run` / `gh run rerun` 触发构建。
+- 小功能/小修复先攒着：本地提交或放分支，等用户说发版时再**统一升一次版本号**，一起更新 `RELEASE.md` 和 `.github/release_notes.md`，再推送触发一次构建；不要每个小改动都升版发版。
+- 只改文档（如 `RELEASE.md`、`.github/release_notes.md`，不在 workflow 触发路径里）的按需提交通常不会触发构建，但仍不要顺手改 `pubspec.yaml` 或夹带 `lib/**` 改动。
+
 ## 版本号格式
 
 `MAJOR.MINOR.PATCH[-mod][+build]`，例如 `4.3.0-mod`。
@@ -31,6 +38,7 @@
 
 ## 发版流程
 
+0. **先向用户确认本次发版**（见「发版前确认」）；用户同意后才执行下面步骤。
 1. 按上表判断该 + 哪一位，改 `pubspec.yaml`：
    ```yaml
    version: 4.6.2-mod+4211
