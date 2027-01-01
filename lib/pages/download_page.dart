@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:pica_comic/base.dart';
 import 'package:pica_comic/comic_source/comic_source.dart';
 import 'package:pica_comic/foundation/download_enqueue_store.dart';
+import 'package:pica_comic/foundation/download_marks.dart';
 import 'package:pica_comic/foundation/download_read_progress.dart';
 import 'package:pica_comic/foundation/history.dart';
 import 'package:pica_comic/foundation/read_positions.dart';
@@ -214,6 +215,25 @@ Future<void> loadWatchProgress(DownloadPageLogic logic) async {
 }
 
 class DownloadPageLogic extends StateController {
+  DownloadPageLogic() {
+    DownloadMarkStore.instance.addListener(_onMarksChanged);
+  }
+
+  /// 待删除标记变化(在阅读器里选了「待删除」/「下次继续看」)时刷新筛选结果
+  void _onMarksChanged() {
+    filterDirty = true;
+    try {
+      find();
+      update();
+    } catch (_) {
+      //页面已销毁
+    }
+  }
+
+  void disposeMarkListener() {
+    DownloadMarkStore.instance.removeListener(_onMarksChanged);
+  }
+
   ///是否正在加载
   bool loading = true;
 
@@ -299,9 +319,12 @@ class DownloadPageLogic extends StateController {
     resetSelected(comics.length);
   }
 
-  /// 阅读进度筛选: 看过(有阅读记录) / 已看完(100%) / ≥80% / ≥40%
+  /// 已下载筛选: 待删除 / 看过(有阅读记录) / 已看完(100%) / ≥80% / ≥40%
   bool _matchWatchFilter(DownloadedItem item) {
     if (watchFilter.isEmpty) return true;
+    if (watchFilter == ReadingProgressFilter.pendingDelete) {
+      return DownloadMarkStore.instance.isPendingDelete(item.id);
+    }
     var target = downloadHistoryTarget(item);
     if (target == null) return false;
     return ReadingProgressFilter.matches(watchFilter, watchProgress[target]);
@@ -330,6 +353,7 @@ class DownloadPage extends StatelessWidget {
   Widget build(BuildContext context) {
     return StateBuilder<DownloadPageLogic>(
         init: DownloadPageLogic(),
+        dispose: (logic) => logic.disposeMarkListener(),
         builder: (logic) {
           if (logic.loading) {
             Future.wait([
@@ -469,15 +493,17 @@ class DownloadPage extends StatelessWidget {
     }
 
     return PopupMenuButton<String>(
-      tooltip: "筛选阅读进度".tl,
+      tooltip: "筛选已下载".tl,
       position: PopupMenuPosition.under,
       onSelected: (key) async {
-        if (key != ReadingProgressFilter.all && !logic.watchProgressLoaded) {
+        var progressOption = key != ReadingProgressFilter.all &&
+            key != ReadingProgressFilter.pendingDelete;
+        if (progressOption && !logic.watchProgressLoaded) {
           showToast(message: "正在统计阅读进度".tl);
         }
         // 每次都重算一遍读取位置(页数有缓存, 很快):
         // 从阅读器返回后进度已经变了, 不能拿旧数据筛
-        if (key != ReadingProgressFilter.all) {
+        if (progressOption) {
           await loadWatchProgress(logic);
         }
         logic.watchFilter = key;
@@ -493,6 +519,10 @@ class DownloadPage extends StatelessWidget {
         PopupMenuItem(
           value: ReadingProgressFilter.all,
           child: entry(ReadingProgressFilter.all, "全部".tl),
+        ),
+        PopupMenuItem(
+          value: ReadingProgressFilter.pendingDelete,
+          child: entry(ReadingProgressFilter.pendingDelete, "待删除".tl),
         ),
         PopupMenuItem(
           value: ReadingProgressFilter.watched,
@@ -714,6 +744,8 @@ class DownloadPage extends StatelessWidget {
     if (logic.comics[index].type == DownloadType.other) {
       type = (logic.comics[index] as CustomDownloadedItem).sourceName;
     }
+    var pendingDelete =
+        DownloadMarkStore.instance.isPendingDelete(logic.comics[index].id);
     return Padding(
       padding: const EdgeInsets.all(2),
       child: Container(
@@ -722,7 +754,9 @@ class DownloadPage extends StatelessWidget {
                 ? Theme.of(context).colorScheme.surfaceContainerHighest
                 : Colors.transparent,
             borderRadius: const BorderRadius.all(Radius.circular(16))),
-        child: DownloadedComicTile(
+        child: Stack(
+          children: [
+            DownloadedComicTile(
           name: logic.comics[index].name,
           author: logic.comics[index].subTitle,
           imagePath: downloadManager.getCover(logic.comics[index].id),
@@ -850,6 +884,26 @@ class DownloadPage extends StatelessWidget {
               ),
             ]);
           },
+        ),
+            if (pendingDelete)
+              Positioned(
+                right: 8,
+                top: 8,
+                child: IgnorePointer(
+                  child: Container(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                    decoration: BoxDecoration(
+                      color: Colors.red,
+                      borderRadius: BorderRadius.circular(4),
+                    ),
+                    child: Text("待删除".tl,
+                        style: const TextStyle(
+                            fontSize: 11, color: Colors.white)),
+                  ),
+                ),
+              ),
+          ],
         ),
       ),
     );

@@ -9,6 +9,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:pica_comic/base.dart';
 import 'package:pica_comic/comic_source/comic_source.dart';
 import 'package:pica_comic/foundation/app.dart';
+import 'package:pica_comic/foundation/download_marks.dart';
 import 'package:pica_comic/foundation/local_favorites.dart';
 import 'package:pica_comic/foundation/log.dart';
 import 'package:pica_comic/network/custom_download_model.dart';
@@ -784,6 +785,8 @@ class DownloadManager with _DownloadDb implements Listenable {
         var directory = getDirectoryOrNull(id);
         _DownloadDb._cache.remove(id);
         _deleteFromDb(id);
+        // 下载记录都删了, 对应的「待删除」标记也一并清掉, 免得重下后还带着旧标记
+        DownloadMarkStore.instance.removeMarks([id]);
         // 目录名查不到时只清数据库记录: 空目录名拼出来就是下载根目录,
         // 用它去删会把整批下载全带走
         if (directory == null || directory.isEmpty) {

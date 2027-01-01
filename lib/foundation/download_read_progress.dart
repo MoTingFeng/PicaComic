@@ -38,6 +38,9 @@ class ReadingProgressFilter {
   /// 看完 40% 以上
   static const over40 = "40";
 
+  /// 已标记为待删除(看完退出时选了「待删除」)
+  static const pendingDelete = "pendingDelete";
+
   /// [progress] 为 null 表示本地没有该作品的阅读记录
   static bool matches(String filter, DownloadProgressResult? progress) {
     if (filter.isEmpty) return true;
@@ -62,6 +65,24 @@ class ReadingProgressFilter {
 /// 单话作品也能分出 40%/80%; 只看了一部分的作品不会被当成「已看完」。
 /// 每话页码来自 ReadPositionStore(与已下载页每话进度同一数据源);
 /// 老记录没有逐话页码时, 退回用当前话的阅读位置估算全书进度。
+/// 是否读到最后一话的最后一页。
+///
+/// 双页模式读到最后时页码会停在末页前 1~2 页, 需要留容差;
+/// 有章节的作品还要确认当前已经在最后一话。
+bool isAtComicEnd({
+  required bool hasEp,
+  required int order,
+  required int? totalEps,
+  required int index,
+  required int length,
+  required bool twoPageMode,
+}) {
+  if (length <= 0) return false;
+  if (hasEp && order < (totalEps ?? 1)) return false;
+  var tolerance = twoPageMode ? 2 : 0;
+  return index >= length - tolerance;
+}
+
 class DownloadReadProgress {
   DownloadReadProgress._();
 

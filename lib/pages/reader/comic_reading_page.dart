@@ -31,6 +31,8 @@ import 'package:pica_comic/network/res.dart';
 import 'package:pica_comic/pages/comic_page.dart';
 import 'package:pica_comic/tools/keep_screen_on.dart';
 import 'package:pica_comic/foundation/image_manager.dart';
+import 'package:pica_comic/foundation/download_marks.dart';
+import 'package:pica_comic/foundation/download_read_progress.dart';
 import 'package:pica_comic/foundation/history.dart';
 import 'package:pica_comic/foundation/read_positions.dart';
 import 'package:pica_comic/tools/save_image.dart';
@@ -62,6 +64,47 @@ part 'reading_type.dart';
 part 'reading_settings.dart';
 
 part 'reading_data.dart';
+
+/// 阅读器退出守卫: 看完已下载的漫画要退出时先问一句
+class _ReaderExitGuard extends StatefulWidget {
+  const _ReaderExitGuard({required this.onExit, required this.child});
+
+  /// 返回 true 表示放行退出; false 留在阅读器里
+  final Future<bool> Function() onExit;
+  final Widget child;
+
+  @override
+  State<_ReaderExitGuard> createState() => _ReaderExitGuardState();
+}
+
+class _ReaderExitGuardState extends State<_ReaderExitGuard> {
+  bool _allowPop = false;
+  bool _checking = false;
+
+  @override
+  Widget build(BuildContext context) {
+    return PopScope(
+      canPop: _allowPop,
+      onPopInvokedWithResult: (didPop, result) async {
+        if (didPop || _checking) return;
+        _checking = true;
+        bool allow = false;
+        try {
+          allow = await widget.onExit();
+        } finally {
+          _checking = false;
+        }
+        if (!mounted || !allow) return;
+        setState(() => _allowPop = true);
+        // canPop 在本帧更新后才生效, 下一帧再真正 pop
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) Navigator.of(context).pop();
+        });
+      },
+      child: widget.child,
+    );
+  }
+}
 
 ///阅读器
 class ComicReadingPage extends StatelessWidget {
@@ -218,6 +261,67 @@ class ComicReadingPage extends StatelessWidget {
 
   bool get useDarkBackground => appdata.appSettings.useDarkBackground;
 
+  /// 当前是不是已经读到最后一话的最后一页(双页模式末页页码会少记 1~2 页)
+  bool _isFinishedReading(ComicReadingPageLogic logic) {
+    if (logic.isLoading || logic.urls.isEmpty) return false;
+    return isAtComicEnd(
+      hasEp: readingData.hasEp,
+      order: logic.order,
+      totalEps: readingData.eps?.length,
+      index: logic.index,
+      length: logic.length,
+      twoPageMode: appdata.settings[9] == "5" || appdata.settings[9] == "6",
+    );
+  }
+
+  /// 看完已下载的漫画退出时, 让用户选「待删除」还是「下次继续看」
+  Future<bool> _handleExit(ComicReadingPageLogic logic) async {
+    var downloadId = readingData.downloadId;
+    // 只有已下载的漫画才提示, 在线看的不打扰
+    if (!DownloadManager().isExists(downloadId)) return true;
+    if (!_isFinishedReading(logic)) return true;
+    // 退出前先把阅读位置落盘
+    if (history != null) _updateHistory(logic, false);
+    var mark = DownloadMarkStore.instance;
+    var choice = await showDialog<String>(
+      context: App.globalContext!,
+      builder: (dialogContext) => AlertDialog(
+        title: Text("看完了".tl),
+        content: Text(
+          "「${readingData.title.replaceAll("\n", "")}」已下载。要标记待删除, 还是留着下次继续看?"
+              .tl,
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop("cancel"),
+            child: Text("取消".tl),
+          ),
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop("keep"),
+            child: Text("下次继续看".tl),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(dialogContext).pop("delete"),
+            child: Text("待删除".tl),
+          ),
+        ],
+      ),
+    );
+    if (choice == null || choice == "cancel") return false;
+    if (choice == "delete") {
+      var already = mark.isPendingDelete(downloadId);
+      mark.markPendingDelete(downloadId);
+      showToast(
+          message: already
+              ? "已在待删除列表中".tl
+              : "已标记为待删除, 可在已下载页筛出来删除".tl);
+    } else if (choice == "keep") {
+      mark.clearPendingDelete(downloadId);
+      showToast(message: "已保留, 下次继续看".tl);
+    }
+    return true;
+  }
+
   @override
   Widget build(BuildContext context) {
     return StateBuilder<ComicReadingPageLogic>(initState: (logic) {
@@ -288,7 +392,9 @@ class ComicReadingPage extends StatelessWidget {
             StateController.findOrNull<WindowFrameController>()?.resetTheme());
       }
     }, builder: (logic) {
-      return DefaultTextStyle.merge(
+      return _ReaderExitGuard(
+        onExit: () => _handleExit(logic),
+        child: DefaultTextStyle.merge(
         style: TextStyle(
           color: useDarkBackground ? Colors.white : null,
           fontSize: 16,
@@ -387,6 +493,7 @@ class ComicReadingPage extends StatelessWidget {
               return buildErrorView(logic, context);
             }
           }),
+        ),
         ),
       );
     });

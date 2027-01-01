@@ -64,6 +64,33 @@ void main() {
       !ReadingProgressFilter.matches(ReadingProgressFilter.over80, null),
       '≥80%: 未看过不命中');
 
+  // 看完判据: 必须最后一话最后一页; 双页模式留 2 页容差
+  _check(
+      isAtComicEnd(
+          hasEp: true, order: 3, totalEps: 3, index: 10, length: 10,
+          twoPageMode: false),
+      '看完判据: 最后一话最后一页命中');
+  _check(
+      !isAtComicEnd(
+          hasEp: true, order: 2, totalEps: 3, index: 10, length: 10,
+          twoPageMode: false),
+      '看完判据: 不是最后一话不命中');
+  _check(
+      !isAtComicEnd(
+          hasEp: false, order: 1, totalEps: null, index: 9, length: 10,
+          twoPageMode: false),
+      '看完判据: 单页模式差一页不命中');
+  _check(
+      isAtComicEnd(
+          hasEp: true, order: 3, totalEps: 3, index: 8, length: 10,
+          twoPageMode: true),
+      '看完判据: 双页模式末页容差命中');
+  _check(
+      !isAtComicEnd(
+          hasEp: false, order: 1, totalEps: null, index: 1, length: 0,
+          twoPageMode: false),
+      '看完判据: 没有页数不命中');
+
   print(_failed == 0 ? '全部通过' : '失败 $_failed 项');
   if (_failed != 0) {
     throw StateError('download progress smoke failed');
